@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.0.0
+VERSION=1.1.0
 BIN_DIR=/usr/local/bin
 BACKUP_DIR=/var/backups/maicontrol
 SSH_CONFIG=/etc/ssh/sshd_config
@@ -15,24 +15,43 @@ MULTITEST_URL=https://raw.githubusercontent.com/saveksme/multitest/master/multit
 TBLOCKER_URL=https://git.new/install
 DOCKER_URL=https://get.docker.com/
 
-accent='' green='' yellow='' red='' reset=''
-if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then
-    accent=$'\e[1;36m' green=$'\e[1;32m' yellow=$'\e[1;33m' red=$'\e[1;31m' reset=$'\e[0m'
-fi
+accent='' green='' yellow='' red='' violet='' dim='' bold='' highlight='' reset=''
+set_palette() {
+    bold=$'\e[1m' reset=$'\e[0m'
+    case "${TERM:-}" in
+        *256color*|*direct*)
+            accent=$'\e[38;5;81m' green=$'\e[38;5;86m' yellow=$'\e[38;5;221m'
+            violet=$'\e[38;5;141m' red=$'\e[38;5;203m' dim=$'\e[38;5;103m'
+            highlight=$'\e[1;38;5;17;48;5;221m' ;;
+        *)
+            accent=$'\e[96m' green=$'\e[92m' yellow=$'\e[93m'
+            violet=$'\e[95m' red=$'\e[91m' dim=$'\e[90m'
+            highlight=$'\e[1;30;43m' ;;
+    esac
+}
+if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then set_palette; fi
 
-ok()   { printf '%s%s%s\n' "$green" "$*" "$reset"; }
-warn() { printf '%s%s%s\n' "$yellow" "$*" "$reset" >&2; }
-fail() { printf '%s%s%s\n' "$red" "$*" "$reset" >&2; return 1; }
+# Прогресс и вопросы идут в stderr, чтобы не попасть в результат $(...).
+step() { printf '  %s›  %s%s\n' "$accent" "$*" "$reset" >&2; }
+ok()   { printf '%s%s%s%s\n' "$green" "${green:+  ✓  }" "$*" "$reset"; }
+warn() { printf '  %s!  %s%s\n' "$yellow" "$*" "$reset" >&2; }
+fail() { printf '  %s×  %s%s\n' "$red" "$*" "$reset" >&2; return 1; }
 has()  { command -v "$1" >/dev/null 2>&1; }
 
 ask() {
-    printf '%s' "$2" >&2
+    printf '  %s❯%s %s' "$green" "$reset" "$2" >&2
     IFS= read -r "$1"
+}
+
+return_prompt() {
+    local reply
+    printf '\n  %s Вернуться в меню — Enter... %s ' "$highlight" "$reset" >&2
+    IFS= read -r reply
 }
 
 confirm() {
     local reply
-    while ask reply "$1  [1 — нет, 2 — да] "; do
+    while ask reply "$1  [${red}1 — нет${reset}, ${green}2 — да${reset}] "; do
         case "$reply" in
             2) return 0 ;;
             1|'') return 1 ;;
@@ -43,9 +62,15 @@ confirm() {
 }
 
 ensure_command() {
+    local package=${2:-$1}
     has "$1" && return 0
-    printf 'Устанавливаю пакет %s…\n' "${2:-$1}"
-    apt-get update -qq && apt-get install -y "${2:-$1}" && has "$1"
+    warn "Команда $1 не найдена."
+    step "Начинаю установку пакета $package..."
+    if ! apt-get update -qq || ! apt-get install -y "$package" || ! has "$1"; then
+        fail "Не удалось установить $package. Проверьте вывод APT."
+        return 1
+    fi
+    ok "Пакет $package установлен."
 }
 
 # Копии хранятся вне каталогов, которые службы читают как конфигурацию.
@@ -54,12 +79,13 @@ backup_file() {
     (umask 077 && mkdir -p -- "$BACKUP_DIR") || return 1
     copy=$(mktemp "$BACKUP_DIR/${1##*/}.$(date +%Y%m%d-%H%M%S).XXXXXX") || return 1
     cp -p -- "$1" "$copy" || return 1
-    printf 'Резервная копия: %s\n' "$copy" >&2
+    step "Резервная копия: $copy"
     printf '%s\n' "$copy"
 }
 
 download_script() {
     ensure_command curl || return 1
+    step 'Скачиваю скрипт и проверяю синтаксис...'
     curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
         --retry 2 -o "$2" "$1" && [[ -s $2 ]] && bash -n "$2"
 }
@@ -88,22 +114,29 @@ uninstall_command() {
 
 change_password() {
     local password
-    confirm 'Сменить пароль root и показать его на экране?' || return 0
+    step 'Проверяю OpenSSL и chpasswd...'
     ensure_command openssl && ensure_command chpasswd passwd || return 1
+    step 'Генерирую новый пароль и меняю его для root...'
     # Отдельный Bash с errexit и pipefail прервёт команду при ошибке генератора.
     password=$(bash -eo pipefail <<'PASSWORD'
 PASS=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c16); echo "root:$PASS" | chpasswd && echo "$PASS"
 PASSWORD
     ) || return 1
     ok 'Пароль успешно изменен!'
-    printf '%s\n' "$password"
+    printf '%s%s%s\n' "$bold" "$password" "$reset"
     unset password
 }
 
 update_system() {
-    apt-get update && apt-get dist-upgrade -y && apt-get autoremove -y || return 1
+    step 'Обновляю списки пакетов...'
+    apt-get update || return 1
+    step 'Устанавливаю обновления системы...'
+    apt-get dist-upgrade -y || return 1
+    step 'Удаляю ненужные зависимости...'
+    apt-get autoremove -y || return 1
     ok 'Система обновлена.'
     if confirm 'Перезагрузить сервер после обновления?'; then
+        step 'Перезагружаю сервер...'
         systemctl reboot
     fi
 }
@@ -175,21 +208,23 @@ check_listeners() {
 edit_ssh() {
     local staged="$WORK/sshd_config" original old ports port busy state=inactive mode=service
     local -a wanted added=()
+    step 'Проверяю конфигурацию OpenSSH...'
     if [[ ! -f $SSH_CONFIG ]] || ! has sshd; then
         fail 'Не найден сервер OpenSSH.'
         return 1
     fi
     ensure_command nano || return 1
     old=$(ssh_ports "$SSH_CONFIG") || return 1
-    printf 'Порты SSH сейчас: %s\n' "${old//$'\n'/, }"
+    printf '  Порты SSH сейчас: %s%s%s\n' "$green" "${old//$'\n'/, }" "$reset"
     warn 'Оставьте эту сессию открытой. Разрешите новый порт и в панели хостинга.'
-    printf 'Измените строку Port в nano. Сохранить — Ctrl+O, Enter. Выйти — Ctrl+X.\n'
+    step 'Открываю копию sshd_config в nano. Сохранить — Ctrl+O, Enter. Выйти — Ctrl+X.'
     # Редактируем копию: выход без сохранения и ошибки синтаксиса безопасны.
     cp -- "$SSH_CONFIG" "$staged" && nano "$staged" || return 1
     if cmp -s "$SSH_CONFIG" "$staged"; then
         printf 'Файл не изменён.\n'
         return 0
     fi
+    step 'Проверяю синтаксис файла и доступность портов...'
     sshd -t -f "$staged" || return 1
     ports=$(ssh_ports "$staged") && [[ -n $ports ]] || return 1
     mapfile -t wanted <<< "$ports"
@@ -217,6 +252,7 @@ edit_ssh() {
     if [[ $state == active ]]; then
         for port in "${added[@]}"; do ufw allow "$port/tcp" || return 1; done
     fi
+    step 'Применяю настройки и перезапускаю SSH...'
     if cp -- "$staged" "$SSH_CONFIG" && sshd -t && restart_ssh "$mode" &&
         check_listeners "${wanted[@]}"; then
         ok "SSH перезапущен. Порты: ${wanted[*]}"
@@ -234,6 +270,7 @@ edit_ssh() {
 configure_ufw() {
     local detected='' current='' ssh_port node_port port panel_ip
     local -a allowed
+    step 'Определяю порт SSH для настройки UFW...'
     if has sshd; then detected=$(ssh_ports "$SSH_CONFIG" 2>/dev/null) || detected=''; fi
     if [[ -n ${SSH_CONNECTION:-} ]]; then
         current=${SSH_CONNECTION##* }
@@ -262,21 +299,23 @@ configure_ufw() {
     warn 'Проверьте SSH-порт. Пробросы портов Docker могут обходить UFW.'
     confirm 'Применить правила и включить UFW?' || return 0
     ensure_command ufw || return 1
+    step 'Открываю доступ по SSH и добавляю правила UFW...'
     for port in "${allowed[@]}"; do ufw allow "$port/tcp" || return 1; done
     ufw allow 443/tcp &&
         ufw allow from "$panel_ip" proto tcp to any port "$node_port" &&
         ufw allow 80/tcp &&
         ufw deny out 25/tcp &&
         ufw deny out 465/tcp &&
-        ufw deny out 587/tcp &&
-        ufw --force enable || return 1
+        ufw deny out 587/tcp || return 1
+    step 'Включаю UFW...'
+    ufw --force enable || return 1
     ok 'Правила добавлены, UFW включён.'
     if confirm 'Проверить правила?'; then ufw status numbered; fi
 }
 
 follow_logs() {
     local status=0 interrupted=0
-    printf 'Ctrl+C — завершить просмотр логов и вернуться в меню.\n'
+    step 'Открываю логи. Ctrl+C завершит просмотр.'
     trap 'interrupted=1' INT
     docker compose logs -f "$@" || status=$?
     trap - INT
@@ -293,24 +332,31 @@ require_compose() {
 
 restart_node() (
     local choice
-    printf '  1. Обычный перезапуск\n  2. Перезапуск с pull и просмотром логов\n  0. Назад\n'
+    menu_item 1 'Обычный перезапуск'
+    menu_item 2 'Перезапуск с pull и просмотром логов'
+    menu_item 0 'Назад'
     ask choice 'Выберите режим: ' || return 1
     case "$choice" in
         0|'') return 0 ;;
         1|2) ;;
         *) fail 'Неизвестный режим.'; return 1 ;;
     esac
+    step 'Проверяю Docker и конфигурацию ноды...'
     cd "$NODE_DIR" || return 1
     if [[ ! -f docker-compose.yml && ! -f docker-compose.yaml && ! -f compose.yml && ! -f compose.yaml ]]; then
         fail "Не найден файл Compose в $NODE_DIR."
         return 1
     fi
-    require_compose && docker compose config -q && docker compose down || return 1
+    require_compose && docker compose config -q || return 1
+    step 'Останавливаю RemnaNode...'
+    docker compose down || return 1
+    if [[ $choice == 2 ]]; then step 'Загружаю свежие образы...'; fi
     if [[ $choice == 2 ]] && ! docker compose pull; then
         warn 'Ошибка pull. Пробую запустить ноду с локальными образами.'
         docker compose up -d --pull never || warn 'Нода остановлена. Проверьте Docker.'
         return 1
     fi
+    step 'Запускаю RemnaNode...'
     docker compose up -d || return 1
     ok 'RemnaNode запущена.'
     if [[ $choice == 2 ]]; then follow_logs; fi
@@ -343,11 +389,13 @@ write_cron() {
 
 configure_cron() {
     local choice reboot=no
-    printf '  1. Настроить обновления по средам в 03:00\n  2. Показать crontab root\n  0. Назад\n'
+    menu_item 1 'Настроить обновления по средам в 03:00'
+    menu_item 2 'Показать crontab root'
+    menu_item 0 'Назад'
     ask choice 'Выберите действие: ' || return 1
     case "$choice" in
         0|'') return 0 ;;
-        2) crontab -l; return $? ;;
+        2) step 'Читаю расписание root...'; crontab -l; return $? ;;
         1) ;;
         *) fail 'Неизвестное действие.'; return 1 ;;
     esac
@@ -355,31 +403,44 @@ configure_cron() {
     if confirm 'Включить еженедельный ребут во вторник в 03:15? При отказе это задание будет убрано.'; then
         reboot=yes
     fi
-    apt-get update -qq && apt-get install -y sudo cron &&
-        systemctl enable --now cron && write_cron "$reboot"
+    step 'Проверяю и при необходимости устанавливаю sudo и cron...'
+    apt-get update -qq && apt-get install -y sudo cron || return 1
+    step 'Включаю cron и обновляю расписание...'
+    systemctl enable --now cron && write_cron "$reboot"
 }
 
 install_node() (
+    step 'Начинаю установку RemnaNode. Проверяю зависимости...'
     ensure_command curl && ensure_command nano || return 1
     if ! has docker; then
+        warn 'Docker не найден.'
         confirm "Загрузить и запустить установщик Docker с $DOCKER_URL?" || return 0
+        step 'Начинаю установку Docker...'
         download_script "$DOCKER_URL" "$WORK/get-docker.sh" &&
             sh "$WORK/get-docker.sh" || return 1
     elif ! docker compose version >/dev/null 2>&1; then
+        warn 'Плагин Docker Compose не найден.'
+        step 'Устанавливаю docker-compose-plugin...'
         apt-get update -qq && apt-get install -y docker-compose-plugin || return 1
+    else
+        ok 'Docker и Compose уже установлены.'
     fi
-    if ! docker info >/dev/null 2>&1; then systemctl start docker || return 1; fi
+    if ! docker info >/dev/null 2>&1; then
+        step 'Запускаю службу Docker...'
+        systemctl start docker || return 1
+    fi
     require_compose || return 1
     mkdir -p "$NODE_DIR" && cd "$NODE_DIR" || return 1
     umask 077
     if [[ -f docker-compose.yml ]]; then
         backup_file "$NODE_DIR/docker-compose.yml" >/dev/null || return 1
     fi
-    printf 'Вставьте конфигурацию RemnaNode из панели. Сохраните: Ctrl+O, Enter, Ctrl+X.\n'
+    step 'Вставьте конфигурацию ноды из панели. Сохраните её через Ctrl+O, Enter, Ctrl+X.'
     nano docker-compose.yml || return 1
     [[ -s docker-compose.yml ]] || { fail 'Файл docker-compose.yml пуст. Запуск отменён.'; return 1; }
     chmod 600 docker-compose.yml || return 1
     export COMPOSE_FILE=docker-compose.yml
+    step 'Проверяю docker-compose.yml и запускаю ноду...'
     docker compose config -q && docker compose up -d || return 1
     ok 'RemnaNode запущена.'
     follow_logs -t
@@ -416,12 +477,15 @@ clean_logs() {
 }
 
 configure_logrotate() {
+    step 'Готовлю каталог логов и проверяю logrotate...'
     mkdir -p "$LOG_ROOT/remnanode" && ensure_command logrotate || return 1
+    step 'Проверяю правила ротации RemnaNode...'
     create_rotation > "$WORK/remnanode" || return 1
     logrotate -d "$WORK/remnanode" || return 1
     if [[ -f $ROTATE_CONFIG ]] && ! cmp -s "$WORK/remnanode" "$ROTATE_CONFIG"; then
         backup_file "$ROTATE_CONFIG" >/dev/null || return 1
     fi
+    step 'Сохраняю конфигурацию и запускаю ротацию...'
     install -m 0644 "$WORK/remnanode" "$ROTATE_CONFIG" &&
         logrotate -vf "$ROTATE_CONFIG" || return 1
     ok 'Logrotate настроен. Порог — 50 МБ, хранится до 5 архивов.'
@@ -429,20 +493,24 @@ configure_logrotate() {
 }
 
 install_multitest() {
-    printf 'Источник: %s\n' "$MULTITEST_URL"
+    step 'Начинаю установку multitest...'
+    printf '  %s%s%s\n' "$dim" "$MULTITEST_URL" "$reset"
     download_script "$MULTITEST_URL" "$WORK/multitest" &&
         install_command "$WORK/multitest" multitest
 }
 
 install_tblocker() (
-    printf 'Установщик tblocker: %s\n' "$TBLOCKER_URL"
+    step 'Проверяю журнал доступа для tblocker...'
+    printf '  Установщик tblocker: %s%s%s\n' "$accent" "$TBLOCKER_URL" "$reset"
     printf 'Путь к журналу: /var/log/remnanode/access.log\nФайрвол: 1 — iptables.\n'
     if [[ ! -f $LOG_ROOT/remnanode/access.log ]]; then
         warn 'Файл access.log пока не найден. Проверьте журнал Xray и том Docker.'
     fi
     confirm 'Запустить сторонний установщик от root?' || return 0
+    step 'Начинаю установку tblocker...'
     cd "$WORK" && download_script "$TBLOCKER_URL" "$WORK/tblocker.sh" || return 1
     bash "$WORK/tblocker.sh" || return 1
+    step 'Проверяю состояние службы tblocker...'
     systemctl --no-pager status tblocker
 )
 
@@ -483,6 +551,7 @@ build_icmp_rules() {
 
 disable_icmp() {
     local original staged="$WORK/before.rules"
+    step 'Проверяю состояние UFW и правила ICMP...'
     if ! has ufw || [[ $(ufw_state) != active || ! -f $UFW_RULES ]]; then
         fail 'Сначала настройте и включите UFW в пункте 4.'
         return 1
@@ -498,6 +567,7 @@ disable_icmp() {
     warn 'В блоках ICMP для INPUT и FORWARD (IPv4) ACCEPT сменится на DROP.'
     warn 'Это затронет ping и служебные сообщения, в том числе определение MTU.'
     confirm 'Изменить before.rules и перезагрузить правила UFW?' || return 0
+    step 'Проверяю и применяю правила IPv4...'
     if has iptables-restore; then iptables-restore --test --noflush < "$staged" || return 1; fi
     original=$(backup_file "$UFW_RULES") || return 1
     if cp -- "$staged" "$UFW_RULES" && ufw reload; then
@@ -511,28 +581,105 @@ disable_icmp() {
     fi
 }
 
+screen_cols=80
+screen_rows=30
+
+measure_terminal() {
+    local size=''
+    if [[ -t 0 ]] && has stty; then size=$(stty size 2>/dev/null) || size=''; fi
+    read -r screen_rows screen_cols <<< "${size:-${LINES:-30} ${COLUMNS:-80}}"
+    [[ $screen_cols =~ ^[1-9][0-9]{0,3}$ ]] || screen_cols=80
+    [[ $screen_rows =~ ^[1-9][0-9]{0,3}$ ]] || screen_rows=30
+}
+
+show_banner() {
+    if (( screen_cols < 76 || screen_rows < 23 )); then
+        printf '  %s[>_]%s  %smai%scontrol%s  %sv%s%s\n' \
+            "$green" "$reset" "$green" "$accent" "$reset" "$violet" "$VERSION" "$reset"
+        return
+    fi
+    printf '%s\n' \
+        "   ${green}██▄    ▄██    █▄ ▄█ ▄▀▀▀▄ ▀█▀ ${accent}▄▀▀▀▀ ▄▀▀▀▄ █▄  █ ▀▀█▀▀ █▀▀▀▄ ▄▀▀▀▄ █${reset}" \
+        "  ${green}▄█▀▀▀▀▀▀▀▀█▄   █ █ █ █▄▄▄█  █  ${accent}█     █   █ █▀▄ █   █   █▄▄▄▀ █   █ █${reset}" \
+        " ${violet}▀██  ${yellow}█  █${violet}  ██▀  ${green}█   █ █   █  █  ${violet}█     █   █ █  ██   █   █ ▀▄  █   █ █${reset}" \
+        "   ${violet}▀▀██████▀▀    ${green}▀   ▀ ▀   ▀ ▀▀▀ ${violet} ▀▀▀▀  ▀▀▀  ▀   ▀   ▀   ▀   ▀  ▀▀▀  ▀▀▀▀▀${reset}"
+    printf '     %sv%-9s%s  %sУправление сервером%s   %s/   Debian · Ubuntu   /   RemnaNode%s\n' \
+        "$yellow" "$VERSION" "$reset" "$bold" "$reset" "$dim" "$reset"
+}
+
+section_title() {
+    # Считаем буквы, а не байты, даже если SSH-сессия использует локаль C.
+    local LC_ALL=C.UTF-8
+    local color=$1 label=$2 width=$((screen_cols - 4)) rule
+    if (( width > 72 )); then width=72; fi
+    local rest=$((width - ${#label} - 4))
+    if (( rest < 0 )); then rest=0; fi
+    printf -v rule '%*s' "$rest" ''
+    printf '  %s━━ %s%s%s %s%s%s\n' "$color" "$bold" "$label" "$reset" "$dim" "${rule// /─}" "$reset"
+}
+
+menu_item() {
+    local LC_ALL=C.UTF-8
+    local number=$1 label=$2 hint=${3:-} key=$green note=$dim
+    if [[ $number == 0 ]]; then key=$red; fi
+    if [[ $number == 1 ]]; then note=$yellow; fi
+    printf '  %s%2s)%s  %s' "$key" "$number" "$reset" "$label"
+    if [[ -n $hint ]]; then
+        if (( screen_cols >= 68 && ${#label} < 32 )); then
+            printf '%*s%s%s%s' "$((32 - ${#label}))" '' "$note" "$hint" "$reset"
+        elif [[ $number == 1 ]]; then
+            printf ' %s· сразу%s' "$note" "$reset"
+        fi
+    fi
+    printf '\n'
+}
+
+# Одинаковые подписи в главном меню и перед выполнением действия.
+menu_labels=(
+    'Выход'
+    'Сменить пароль root'
+    'Обновить систему'
+    'Изменить порт SSH'
+    'Настроить и включить UFW'
+    'Перезапустить RemnaNode'
+    'Настроить расписание'
+    'Установить RemnaNode'
+    'Настроить ротацию логов'
+    'Установить multitest'
+    'Ограничить торренты'
+    'Отключить ICMP для IPv4'
+)
+
 show_menu() {
-    printf '\n%s  maicontrol%s    v%s  /  Debian · Ubuntu\n' "$accent" "$reset" "$VERSION"
-    printf '  ────────────────────────────────────────────\n'
-    printf '%s  СЕРВЕР%s\n' "$accent" "$reset"
-    printf '   1   Сменить пароль root\n'
-    printf '   2   Обновить систему\n'
-    printf '   3   Изменить порт SSH\n'
-    printf '   4   Настроить и включить UFW\n'
-    printf '%s  НОДА И ОБСЛУЖИВАНИЕ%s\n' "$accent" "$reset"
-    printf '   5   Перезапустить RemnaNode\n'
-    printf '   6   Настроить cron или проверить расписание\n'
-    printf '   7   Установить RemnaNode\n'
-    printf '   8   Настроить logrotate и очистку логов\n'
-    printf '%s  ИНСТРУМЕНТЫ И СЕТЬ%s\n' "$accent" "$reset"
-    printf '   9   Установить multitest\n'
-    printf '  10   Ограничить торренты через tblocker\n'
-    printf '  11   Отключить ICMP в правилах UFW (IPv4)\n'
-    printf '  ────────────────────────────────────────────\n'
-    printf '   0   Выход\n\n'
+    measure_terminal
+    show_banner
+    if (( screen_rows >= 24 )); then printf '\n'; fi
+    section_title "$accent" 'СЕРВЕР'
+    menu_item 1 "${menu_labels[1]}" 'без подтверждения'
+    menu_item 2 "${menu_labels[2]}" 'APT · очистка пакетов'
+    menu_item 3 "${menu_labels[3]}" 'nano · проверка sshd'
+    menu_item 4 "${menu_labels[4]}" 'SSH · HTTP · HTTPS · нода'
+    if (( screen_rows >= 26 )); then printf '\n'; fi
+    section_title "$violet" 'НОДА И ОБСЛУЖИВАНИЕ'
+    menu_item 5 "${menu_labels[5]}" 'с обновлением или без'
+    menu_item 6 "${menu_labels[6]}" 'cron · по средам в 03:00'
+    menu_item 7 "${menu_labels[7]}" 'Docker Compose'
+    menu_item 8 "${menu_labels[8]}" 'logrotate · очистка'
+    if (( screen_rows >= 26 )); then printf '\n'; fi
+    section_title "$yellow" 'ИНСТРУМЕНТЫ И СЕТЬ'
+    menu_item 9 "${menu_labels[9]}" 'диагностика сервера'
+    menu_item 10 "${menu_labels[10]}" 'tblocker'
+    menu_item 11 "${menu_labels[11]}" 'UFW · INPUT и FORWARD'
+    if (( screen_rows >= 22 )); then printf '\n'; fi
+    menu_item 0 "${menu_labels[0]}"
+    printf '\n'
 }
 
 run_action() {
+    if [[ $1 =~ ^([1-9]|10|11)$ ]]; then
+        section_title "$accent" "$1  /  ${menu_labels[$1]}"
+        printf '\n'
+    fi
     case "$1" in
         1) change_password ;;
         2) update_system ;;
@@ -550,19 +697,20 @@ run_action() {
 }
 
 menu_loop() {
-    local choice reply
+    local choice
     while :; do
         if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[H\033[2J'; fi
         show_menu
-        ask choice '  Выберите пункт: ' || break
+        ask choice "${bold}Выберите пункт${reset} ${accent}[0–11]${reset}  " || break
         case "$choice" in
             0|q|Q) break ;;
             '') continue ;;
         esac
         printf '\n'
-        run_action "$choice" || warn 'Действие не завершено. Проверьте сообщения выше.'
-        printf '\n'
-        ask reply 'Вернуться в меню — Enter ' || break
+        if ! run_action "$choice"; then
+            printf '  %s×  Действие не завершено. Проверьте сообщения выше.%s\n' "$red" "$reset" >&2
+        fi
+        return_prompt || break
     done
 }
 

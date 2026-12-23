@@ -2,6 +2,7 @@
 # Локальная проверка без root, сети и настоящих системных служб.
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
+export NO_COLOR=1
 source ./maicontrol.sh
 TEST_AREA=$(mktemp -d)
 export TEST_AREA
@@ -12,7 +13,6 @@ report_failure() {
     if [[ -f $TEST_AREA/output ]]; then cat "$TEST_AREA/output" >&3; fi
 }
 trap 'report_failure "$LINENO"' ERR
-export NO_COLOR=1
 unset SSH_CONNECTION FAIL_COMMAND EDIT_PORT FAKE_UFW STOP_LOGS BUSY_PORT
 BIN_DIR=$TEST_AREA/local
 BACKUP_DIR=$TEST_AREA/backups
@@ -52,9 +52,32 @@ install_command ./maicontrol.sh maicontrol > "$OUT"
 check_line "$OUT" 'Установлено! Запуск: maicontrol'
 cmp ./maicontrol.sh "$BIN_DIR/maicontrol"
 bash "$BIN_DIR/maicontrol" --preview > "$OUT"
-[[ $(grep -Ec '^ +[0-9]+ ' "$OUT") == 12 ]]
+[[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 12 ]]
+if grep -Fq $'\e[' "$OUT"; then exit 1; fi
 reject main --unknown
 pass 'Установка, предпросмотр и проверка аргументов'
+
+(
+    export LC_ALL=C.UTF-8
+    COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+    grep -Fq 'без подтверждения' "$OUT"
+    grep -Fq '██▄' "$OUT"
+    [[ $(wc -l < "$OUT") -lt 24 && $(wc -L < "$OUT") -lt 80 ]]
+    LC_ALL=C COLUMNS=80 LINES=24 show_menu </dev/null > "$TEST_AREA/menu-c"
+    cmp "$OUT" "$TEST_AREA/menu-c"
+    COLUMNS=40 LINES=20 show_menu </dev/null > "$OUT"
+    grep -Fq 'maicontrol' "$OUT"
+    grep -Fq '· сразу' "$OUT"
+    [[ $(wc -l < "$OUT") -lt 20 && $(wc -L < "$OUT") -lt 40 ]]
+    for mode in xterm xterm-256color; do
+        TERM=$mode set_palette
+        [[ -n $highlight && $highlight != "$accent" ]]
+        return_prompt <<< '' > "$OUT" 2>&1
+        grep -Fq "${highlight} Вернуться в меню — Enter... ${reset}" "$OUT"
+        [[ $(read_port 'Порт' 2222 <<< '' 2>/dev/null) == 2222 ]]
+    done
+)
+pass 'Меню 80×24 и 40×20, подсветка Enter и чистый вывод без ANSI'
 
 bash "$BIN_DIR/maicontrol" --help > "$OUT"
 grep -q 'maicontrol uninstall' "$OUT"
@@ -67,14 +90,17 @@ uninstall_command > "$OUT"
 check_line "$BIN_DIR/keep" 'keep'
 pass 'Удаление только команды maicontrol и повторное удаление'
 
-run_action 1 <<< 2 > "$OUT" 2>&1
+run_action 1 </dev/null > "$OUT" 2>&1
+check_line "$OUT" 'Пароль успешно изменен!'
 check_line "$OUT" 'abc1234567890ABC'
+[[ $(grep -c 'abc1234567890ABC' "$OUT") == 1 ]]
+if grep -Fq '2 — да' "$OUT"; then exit 1; fi
 check_line "$TEST_AREA/password" 'root:abc1234567890ABC'
-FAIL_COMMAND='openssl rand -base64 24' reject run_action 1 <<< 2
+FAIL_COMMAND='openssl rand -base64 24' reject run_action 1 </dev/null
 [[ $(grep -c '^chpasswd ' "$CALLS") == 1 ]]
-FAIL_COMMAND='chpasswd ' reject run_action 1 <<< 2
-if grep -Fq 'abc1234567890ABC' "$OUT"; then exit 1; fi
-pass 'Пароль, сбой генератора и отказ chpasswd'
+FAIL_COMMAND='chpasswd ' reject run_action 1 </dev/null
+if grep -Eq 'abc1234567890ABC|Пароль успешно' "$OUT"; then exit 1; fi
+pass 'Пароль без подтверждения, сбой генератора и отказ chpasswd'
 
 run_action 2 <<< 1 > "$OUT" 2>&1
 check_line "$CALLS" 'apt-get dist-upgrade -y'
@@ -164,6 +190,10 @@ pass 'Установка RemnaNode с существующим Docker'
     run_action 7 <<< 2 > "$OUT" 2>&1
 )
 check_line "$CALLS" 'apt-get install -y curl'
+grep -Fq 'Команда curl не найдена.' "$OUT"
+grep -Fq 'Начинаю установку пакета curl...' "$OUT"
+grep -Fq 'Пакет curl установлен.' "$OUT"
+grep -Fq 'Начинаю установку Docker...' "$OUT"
 check_line "$CALLS" 'mock installer'
 check_line "$CALLS" 'docker compose up -d'
 pass 'Установка RemnaNode без curl и Docker'
@@ -228,7 +258,11 @@ reject run_action 11 <<< 2
 check_line "$UFW_RULES" 'unrecognized'
 pass 'Изменение только двух блоков ICMP, повтор и откат UFW'
 
-menu_loop <<< $'2\n1\n\n0' > "$OUT" 2>&1
-grep -Fq 'Вернуться в меню — Enter' "$OUT"
-[[ $(grep -c 'Сменить пароль root' "$OUT") == 2 ]]
-pass 'Возврат в меню по Enter и выход'
+menu_loop <<< $'1\n\n2\n1\n\n42\n\n0' > "$OUT" 2>&1
+[[ $(grep -Fc 'Вернуться в меню — Enter...' "$OUT") == 3 ]]
+[[ $(grep -Fc 'Выберите пункт [0–11]' "$OUT") == 4 ]]
+grep -Fq '1  /  Сменить пароль root' "$OUT"
+grep -Fq '2  /  Обновить систему' "$OUT"
+grep -Fq 'Обновляю списки пакетов...' "$OUT"
+[[ $(grep -c '^chpasswd ' "$CALLS") == 1 ]]
+pass 'Заголовок выбранного действия, возврат после успеха и ошибки, выход'
