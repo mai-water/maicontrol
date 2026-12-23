@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.5.4
+VERSION=1.5.5
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -49,7 +49,13 @@ ask() {
 }
 
 ask_action() {
-    ask "$1" "$2  ${violet}0 — отмена${reset}  " || return "$CANCELLED"
+    local cancel="${violet}0 — отмена${reset}" prompt
+    if [[ -n ${3:-} ]]; then
+        prompt="${accent}$3${reset}  $cancel"$'\n'"  $2: "
+    else
+        prompt="$2  $cancel  "
+    fi
+    ask "$1" "$prompt" || return "$CANCELLED"
     case "${!1}" in
         0|q|Q) return "$CANCELLED" ;;
     esac
@@ -279,7 +285,7 @@ read_port() {
     local title=$1 fallback=$2 port suffix=''
     [[ -z $fallback ]] || suffix=" [$fallback]"
     while :; do
-        ask_action port "$title$suffix" || return $?
+        ask_action port "$title$suffix" "${3:-}" || return $?
         port=${port:-$fallback}
         if valid_port "$port"; then
             printf '%s\n' "$port"
@@ -398,7 +404,7 @@ edit_ssh() {
     if [[ $state == active ]]; then
         warn 'UFW включён. Для нового порта будет разрешён вход со всех адресов.'
     fi
-    port=$(read_port 'Введите новый порт SSH (Enter — без изменений)' "$old") || return $?
+    port=$(read_port 'Введите новый порт' "$old" 'Enter — без изменений') || return $?
     if [[ $port == "$old" ]]; then
         ok "SSH остаётся на порту $old. Изменений нет."
         return 0

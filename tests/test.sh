@@ -123,6 +123,8 @@ check_menu_tail() {
         grep -Fq "${green}❯  ${bold}${accent}Вернуться в меню — Enter...${reset}" "$OUT"
         if grep -Eq '(\[|;)(4[0-9]|10[0-7])(;|m)' "$OUT"; then exit 1; fi
         [[ $(read_port 'Порт' 2222 <<< '' 2>/dev/null) == 2222 ]]
+        [[ $(read_port 'Введите новый порт' 2222 'Enter — без изменений' <<< '' 2>"$OUT") == 2222 ]]
+        [[ $(tail -n 1 "$OUT") == '  Введите новый порт [2222]: ' ]]
     done
 )
 pass 'Меню 80×24 и 40×20, подсветка Enter и чистый вывод без ANSI'
@@ -361,8 +363,9 @@ pass 'Порт SSH в меню, резервный вывод порта сес�
 cp "$SSH_CONFIG" "$WORK/original-ssh"
 check_cancel 3
 check_cancel 3 q
+reject run_action 3 <<< 0
+[[ $(tail -n 2 "$OUT") == $'  ❯ Enter — без изменений  0 — отмена\n  Введите новый порт [22]: ' ]]
 run_action 3 <<< '' > "$OUT" 2>&1
-grep -Fq 'Введите новый порт SSH (Enter — без изменений) [22]  0 — отмена' "$OUT"
 grep -Fq 'SSH остаётся на порту 22.' "$OUT"
 run_action 3 <<< 22 > "$OUT" 2>&1
 reject run_action 3 <<< $'-4\n65536\n22abc'
@@ -392,7 +395,7 @@ if grep -q 'delete allow' "$CALLS"; then exit 1; fi
 pass 'Откат при отсутствии нового слушателя без удаления существующего правила'
 
 run_action 3 <<< 2222 > "$OUT" 2>&1
-[[ $(grep -Fc 'Введите новый порт SSH' "$OUT") == 1 ]]
+[[ $(grep -Fc 'Введите новый порт [22]: ' "$OUT") == 1 ]]
 if grep -Fq '2 — да' "$OUT" || grep -q '^nano ' "$CALLS"; then exit 1; fi
 check_line "$SSH_CONFIG" 'Port 2222'
 tail -n +2 "$SSH_CONFIG" | cmp - "$WORK/original-ssh"
