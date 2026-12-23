@@ -1,0 +1,616 @@
+#!/bin/bash
+# maicontrol — интерактивное управление сервером и RemnaNode.
+set +x
+set -o pipefail
+
+VERSION=1.0.0
+BIN_DIR=/usr/local/bin
+BACKUP_DIR=/var/backups/maicontrol
+SSH_CONFIG=/etc/ssh/sshd_config
+UFW_RULES=/etc/ufw/before.rules
+NODE_DIR=/opt/remnanode
+LOG_ROOT=/var/log
+ROTATE_CONFIG=/etc/logrotate.d/remnanode
+MULTITEST_URL=https://raw.githubusercontent.com/saveksme/multitest/master/multitest.sh
+TBLOCKER_URL=https://git.new/install
+DOCKER_URL=https://get.docker.com/
+
+accent='' green='' yellow='' red='' reset=''
+if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then
+    accent=$'\e[1;36m' green=$'\e[1;32m' yellow=$'\e[1;33m' red=$'\e[1;31m' reset=$'\e[0m'
+fi
+
+ok()   { printf '%s%s%s\n' "$green" "$*" "$reset"; }
+warn() { printf '%s%s%s\n' "$yellow" "$*" "$reset" >&2; }
+fail() { printf '%s%s%s\n' "$red" "$*" "$reset" >&2; return 1; }
+has()  { command -v "$1" >/dev/null 2>&1; }
+
+ask() {
+    printf '%s' "$2" >&2
+    IFS= read -r "$1"
+}
+
+confirm() {
+    local reply
+    while ask reply "$1  [1 — нет, 2 — да] "; do
+        case "$reply" in
+            2) return 0 ;;
+            1|'') return 1 ;;
+            *) warn 'Введите 1 или 2.' ;;
+        esac
+    done
+    return 1
+}
+
+ensure_command() {
+    has "$1" && return 0
+    printf 'Устанавливаю пакет %s…\n' "${2:-$1}"
+    apt-get update -qq && apt-get install -y "${2:-$1}" && has "$1"
+}
+
+# Копии хранятся вне каталогов, которые службы читают как конфигурацию.
+backup_file() {
+    local copy
+    (umask 077 && mkdir -p -- "$BACKUP_DIR") || return 1
+    copy=$(mktemp "$BACKUP_DIR/${1##*/}.$(date +%Y%m%d-%H%M%S).XXXXXX") || return 1
+    cp -p -- "$1" "$copy" || return 1
+    printf 'Резервная копия: %s\n' "$copy" >&2
+    printf '%s\n' "$copy"
+}
+
+download_script() {
+    ensure_command curl || return 1
+    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
+        --retry 2 -o "$2" "$1" && [[ -s $2 ]] && bash -n "$2"
+}
+
+install_command() {
+    local src=$1 name=$2 stage
+    [[ -s $src && -f $src ]] && bash -n "$src" || return 1
+    mkdir -p "$BIN_DIR" || return 1
+    stage=$(mktemp "$BIN_DIR/.$name.XXXXXXXX") || return 1
+    if ! install -m 0755 "$src" "$stage" || ! mv -fT -- "$stage" "$BIN_DIR/$name"; then
+        rm -f -- "$stage"
+        return 1
+    fi
+    ok "Установлено! Запуск: $name"
+}
+
+uninstall_command() {
+    local target="$BIN_DIR/maicontrol"
+    if [[ ! -e $target && ! -L $target ]]; then
+        printf 'maicontrol уже удалён.\n'
+        return 0
+    fi
+    rm -- "$target" || return 1
+    ok 'maicontrol удалён. Настройки сервера сохранены.'
+}
+
+change_password() {
+    local password
+    confirm 'Сменить пароль root и показать его на экране?' || return 0
+    ensure_command openssl && ensure_command chpasswd passwd || return 1
+    # Отдельный Bash с errexit и pipefail прервёт команду при ошибке генератора.
+    password=$(bash -eo pipefail <<'PASSWORD'
+PASS=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c16); echo "root:$PASS" | chpasswd && echo "$PASS"
+PASSWORD
+    ) || return 1
+    ok 'Пароль успешно изменен!'
+    printf '%s\n' "$password"
+    unset password
+}
+
+update_system() {
+    apt-get update && apt-get dist-upgrade -y && apt-get autoremove -y || return 1
+    ok 'Система обновлена.'
+    if confirm 'Перезагрузить сервер после обновления?'; then
+        systemctl reboot
+    fi
+}
+
+valid_port() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
+}
+
+valid_panel_ipv4() {
+    local octet
+    local -a octets
+    [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS=. read -r -a octets <<< "$1"
+    for octet in "${octets[@]}"; do
+        [[ $octet == 0 || $octet != 0* ]] && (( 10#$octet <= 255 )) || return 1
+    done
+    (( octets[0] > 0 && octets[0] != 127 && octets[0] < 224 ))
+}
+
+read_port() {
+    local title=$1 fallback=$2 port suffix=''
+    [[ -z $fallback ]] || suffix=" [$fallback]"
+    while ask port "$title$suffix: "; do
+        port=${port:-$fallback}
+        if valid_port "$port"; then
+            printf '%s\n' "$port"
+            return 0
+        fi
+        warn 'Нужен номер порта от 1 до 65535 без ведущих нулей.'
+    done
+    return 1
+}
+
+ssh_ports() {
+    # -T учитывает Include и порт по умолчанию, даже если Port закомментирован.
+    sshd -T -f "$1" | awk '$1 == "port" && !seen[$2]++ {print $2}'
+}
+
+ufw_state() {
+    local status
+    status=$(LC_ALL=C ufw status) || return 1
+    case "$status" in
+        'Status: active'*)   echo active ;;
+        'Status: inactive'*) echo inactive ;;
+        *) fail 'Не удалось определить состояние UFW.' ;;
+    esac
+}
+
+restart_ssh() {
+    systemctl daemon-reload || return 1
+    if [[ $1 == socket ]]; then
+        systemctl restart ssh.socket || return 1
+    fi
+    systemctl restart ssh
+}
+
+check_listeners() {
+    local port listeners
+    has ss || return 0
+    for port in "$@"; do
+        listeners=$(ss -H -ltnp "sport = :$port") || return 1
+        if [[ $listeners != *'"sshd"'* && $listeners != *'"systemd"'* ]]; then
+            fail "SSH не слушает порт $port. Проверьте ssh.socket и ListenAddress."
+            return 1
+        fi
+    done
+}
+
+edit_ssh() {
+    local staged="$WORK/sshd_config" original old ports port busy state=inactive mode=service
+    local -a wanted added=()
+    if [[ ! -f $SSH_CONFIG ]] || ! has sshd; then
+        fail 'Не найден сервер OpenSSH.'
+        return 1
+    fi
+    ensure_command nano || return 1
+    old=$(ssh_ports "$SSH_CONFIG") || return 1
+    printf 'Порты SSH сейчас: %s\n' "${old//$'\n'/, }"
+    warn 'Оставьте эту сессию открытой. Разрешите новый порт и в панели хостинга.'
+    printf 'Измените строку Port в nano. Сохранить — Ctrl+O, Enter. Выйти — Ctrl+X.\n'
+    # Редактируем копию: выход без сохранения и ошибки синтаксиса безопасны.
+    cp -- "$SSH_CONFIG" "$staged" && nano "$staged" || return 1
+    if cmp -s "$SSH_CONFIG" "$staged"; then
+        printf 'Файл не изменён.\n'
+        return 0
+    fi
+    sshd -t -f "$staged" || return 1
+    ports=$(ssh_ports "$staged") && [[ -n $ports ]] || return 1
+    mapfile -t wanted <<< "$ports"
+    for port in "${wanted[@]}"; do
+        valid_port "$port" || return 1
+        if ! grep -Fxq "$port" <<< "$old"; then
+            if has ss; then
+                busy=$(ss -H -ltn "sport = :$port") || return 1
+                if [[ -n $busy ]]; then
+                    fail "Порт $port уже занят. Изменения отменены."
+                    return 1
+                fi
+            fi
+            added+=("$port")
+        fi
+    done
+    if has ufw; then state=$(ufw_state) || return 1; fi
+    if systemctl is-active --quiet ssh.socket; then mode=socket; fi
+    printf 'После применения SSH должен слушать: %s\n' "${wanted[*]}"
+    if [[ $state == active && ${#added[@]} -gt 0 ]]; then
+        warn 'Для новых портов SSH будет добавлено разрешение в UFW для всех адресов.'
+    fi
+    confirm 'Применить изменения и перезапустить SSH?' || return 0
+    original=$(backup_file "$SSH_CONFIG") || return 1
+    if [[ $state == active ]]; then
+        for port in "${added[@]}"; do ufw allow "$port/tcp" || return 1; done
+    fi
+    if cp -- "$staged" "$SSH_CONFIG" && sshd -t && restart_ssh "$mode" &&
+        check_listeners "${wanted[@]}"; then
+        ok "SSH перезапущен. Порты: ${wanted[*]}"
+        warn 'Перед выходом проверьте подключение из второго терминала.'
+    else
+        warn 'Не удалось применить SSH. Восстанавливаю предыдущий файл.'
+        if ! cp -p -- "$original" "$SSH_CONFIG" || ! restart_ssh "$mode"; then
+            warn "Проверьте SSH вручную! Копия: $original"
+        fi
+        warn 'Проверьте добавленные правила UFW.'
+        return 1
+    fi
+}
+
+configure_ufw() {
+    local detected='' current='' ssh_port node_port port panel_ip
+    local -a allowed
+    if has sshd; then detected=$(ssh_ports "$SSH_CONFIG" 2>/dev/null) || detected=''; fi
+    if [[ -n ${SSH_CONNECTION:-} ]]; then
+        current=${SSH_CONNECTION##* }
+        valid_port "$current" || current=''
+    fi
+    [[ -z $detected ]] || printf 'Порты из настроек SSH: %s\n' "${detected//$'\n'/, }"
+    ssh_port=$(read_port 'Порт SSH' "${detected%%$'\n'*}") || return 1
+    allowed=("$ssh_port")
+    if [[ -n $current && $current != "$ssh_port" ]]; then
+        allowed+=("$current")
+        warn "Сохраню доступ и к порту текущей сессии ($current)."
+    fi
+    while :; do
+        node_port=$(read_port 'Порт RemnaNode' '') || return 1
+        if [[ " 80 443 ${allowed[*]} " != *" $node_port "* ]]; then break; fi
+        warn 'Порт ноды должен отличаться от общедоступных портов SSH, HTTP и HTTPS.'
+    done
+    while :; do
+        ask panel_ip 'IPv4-адрес панели Remnawave: ' || return 1
+        if valid_panel_ipv4 "$panel_ip"; then break; fi
+        warn 'Введите один IPv4-адрес панели без порта, маски подсети и ведущих нулей.'
+    done
+    printf 'Входящие TCP: SSH (%s), 80 и 443. Для %s — разрешение с %s.\n' \
+        "${allowed[*]}" "$node_port" "$panel_ip"
+    printf 'Исходящие TCP: запрет 25, 465, 587. Существующие правила сохраняются.\n'
+    warn 'Проверьте SSH-порт. Пробросы портов Docker могут обходить UFW.'
+    confirm 'Применить правила и включить UFW?' || return 0
+    ensure_command ufw || return 1
+    for port in "${allowed[@]}"; do ufw allow "$port/tcp" || return 1; done
+    ufw allow 443/tcp &&
+        ufw allow from "$panel_ip" proto tcp to any port "$node_port" &&
+        ufw allow 80/tcp &&
+        ufw deny out 25/tcp &&
+        ufw deny out 465/tcp &&
+        ufw deny out 587/tcp &&
+        ufw --force enable || return 1
+    ok 'Правила добавлены, UFW включён.'
+    if confirm 'Проверить правила?'; then ufw status numbered; fi
+}
+
+follow_logs() {
+    local status=0 interrupted=0
+    printf 'Ctrl+C — завершить просмотр логов и вернуться в меню.\n'
+    trap 'interrupted=1' INT
+    docker compose logs -f "$@" || status=$?
+    trap - INT
+    (( interrupted || status == 130 || status == 0 ))
+}
+
+require_compose() {
+    docker compose version >/dev/null 2>&1 || {
+        fail 'Нужен Docker с плагином Compose. Для установки выберите пункт 7.'
+        return 1
+    }
+    docker info >/dev/null || { fail 'Проверьте, запущен ли Docker.'; return 1; }
+}
+
+restart_node() (
+    local choice
+    printf '  1. Обычный перезапуск\n  2. Перезапуск с pull и просмотром логов\n  0. Назад\n'
+    ask choice 'Выберите режим: ' || return 1
+    case "$choice" in
+        0|'') return 0 ;;
+        1|2) ;;
+        *) fail 'Неизвестный режим.'; return 1 ;;
+    esac
+    cd "$NODE_DIR" || return 1
+    if [[ ! -f docker-compose.yml && ! -f docker-compose.yaml && ! -f compose.yml && ! -f compose.yaml ]]; then
+        fail "Не найден файл Compose в $NODE_DIR."
+        return 1
+    fi
+    require_compose && docker compose config -q && docker compose down || return 1
+    if [[ $choice == 2 ]] && ! docker compose pull; then
+        warn 'Ошибка pull. Пробую запустить ноду с локальными образами.'
+        docker compose up -d --pull never || warn 'Нода остановлена. Проверьте Docker.'
+        return 1
+    fi
+    docker compose up -d || return 1
+    ok 'RemnaNode запущена.'
+    if [[ $choice == 2 ]]; then follow_logs; fi
+)
+
+# Удаляем только точные совпадения. Чужие задания в те же часы сохраняются.
+write_cron() {
+    local update='0 3 * * 3 /usr/bin/apt-get update -qq && /usr/bin/apt-get upgrade -y'
+    local reboot='15 3 * * 2 /sbin/reboot'
+    local legacy='0 4 * * * /sbin/reboot'
+    local existing="$WORK/crontab" pending="$WORK/new-crontab"
+    if ! LC_ALL=C crontab -l > "$existing" 2> "$WORK/cron-error"; then
+        if ! grep -Fxq 'no crontab for root' "$WORK/cron-error"; then
+            cat "$WORK/cron-error" >&2
+            return 1
+        fi
+        : > "$existing"
+    fi
+    awk -v u="$update" -v r="$reboot" -v l="$legacy" \
+        '$0 != u && $0 != r && $0 != l' "$existing" > "$pending" || return 1
+    printf '%s\n' "$update" >> "$pending" || return 1
+    if [[ $1 == yes ]]; then printf '%s\n' "$reboot" >> "$pending" || return 1; fi
+    if ! cmp -s "$existing" "$pending"; then
+        if [[ -s $existing ]]; then backup_file "$existing" >/dev/null || return 1; fi
+        crontab - < "$pending" || return 1
+    fi
+    ok 'Расписание root:'
+    crontab -l
+}
+
+configure_cron() {
+    local choice reboot=no
+    printf '  1. Настроить обновления по средам в 03:00\n  2. Показать crontab root\n  0. Назад\n'
+    ask choice 'Выберите действие: ' || return 1
+    case "$choice" in
+        0|'') return 0 ;;
+        2) crontab -l; return $? ;;
+        1) ;;
+        *) fail 'Неизвестное действие.'; return 1 ;;
+    esac
+    warn 'Время сервера. Прежний ежедневный /sbin/reboot в 04:00 будет удалён.'
+    if confirm 'Включить еженедельный ребут во вторник в 03:15? При отказе это задание будет убрано.'; then
+        reboot=yes
+    fi
+    apt-get update -qq && apt-get install -y sudo cron &&
+        systemctl enable --now cron && write_cron "$reboot"
+}
+
+install_node() (
+    ensure_command curl && ensure_command nano || return 1
+    if ! has docker; then
+        confirm "Загрузить и запустить установщик Docker с $DOCKER_URL?" || return 0
+        download_script "$DOCKER_URL" "$WORK/get-docker.sh" &&
+            sh "$WORK/get-docker.sh" || return 1
+    elif ! docker compose version >/dev/null 2>&1; then
+        apt-get update -qq && apt-get install -y docker-compose-plugin || return 1
+    fi
+    if ! docker info >/dev/null 2>&1; then systemctl start docker || return 1; fi
+    require_compose || return 1
+    mkdir -p "$NODE_DIR" && cd "$NODE_DIR" || return 1
+    umask 077
+    if [[ -f docker-compose.yml ]]; then
+        backup_file "$NODE_DIR/docker-compose.yml" >/dev/null || return 1
+    fi
+    printf 'Вставьте конфигурацию RemnaNode из панели. Сохраните: Ctrl+O, Enter, Ctrl+X.\n'
+    nano docker-compose.yml || return 1
+    [[ -s docker-compose.yml ]] || { fail 'Файл docker-compose.yml пуст. Запуск отменён.'; return 1; }
+    chmod 600 docker-compose.yml || return 1
+    export COMPOSE_FILE=docker-compose.yml
+    docker compose config -q && docker compose up -d || return 1
+    ok 'RemnaNode запущена.'
+    follow_logs -t
+)
+
+create_rotation() {
+    cat <<'ROTATION'
+/var/log/remnanode/*.log {
+    size 50M
+    rotate 5
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+ROTATION
+}
+
+clean_logs() {
+    local reply
+    confirm 'УДАЛИТЬ ЛОГИ В АРХИВЕ? Будут удалены *.gz из /var/log/remnanode.' || return 0
+    logrotate -vf "$ROTATE_CONFIG" &&
+        find "$LOG_ROOT/remnanode" -maxdepth 1 -type f -name '*.gz' -delete || return 1
+    ok 'Архивы RemnaNode удалены.'
+    warn 'Отдельное действие: обнуление ВСЕХ обычных файлов в /var/log.'
+    warn 'Это необратимо. Будут потеряны системные журналы, включая историю входов.'
+    warn 'Могут повредиться бинарные журналы и архивы других служб.'
+    ask reply 'Для обнуления введите CLEAR /var/log, для пропуска нажмите Enter: ' || return 0
+    if [[ $reply == 'CLEAR /var/log' ]]; then
+        # Не переходим на другие ФС, не обрабатываем ссылки или файлы с несколькими именами.
+        find "$LOG_ROOT" -xdev -type f -links 1 -exec truncate -c -s 0 -- {} + || return 1
+        ok 'Файлы журналов обнулены.'
+    fi
+}
+
+configure_logrotate() {
+    mkdir -p "$LOG_ROOT/remnanode" && ensure_command logrotate || return 1
+    create_rotation > "$WORK/remnanode" || return 1
+    logrotate -d "$WORK/remnanode" || return 1
+    if [[ -f $ROTATE_CONFIG ]] && ! cmp -s "$WORK/remnanode" "$ROTATE_CONFIG"; then
+        backup_file "$ROTATE_CONFIG" >/dev/null || return 1
+    fi
+    install -m 0644 "$WORK/remnanode" "$ROTATE_CONFIG" &&
+        logrotate -vf "$ROTATE_CONFIG" || return 1
+    ok 'Logrotate настроен. Порог — 50 МБ, хранится до 5 архивов.'
+    clean_logs
+}
+
+install_multitest() {
+    printf 'Источник: %s\n' "$MULTITEST_URL"
+    download_script "$MULTITEST_URL" "$WORK/multitest" &&
+        install_command "$WORK/multitest" multitest
+}
+
+install_tblocker() (
+    printf 'Установщик tblocker: %s\n' "$TBLOCKER_URL"
+    printf 'Путь к журналу: /var/log/remnanode/access.log\nФайрвол: 1 — iptables.\n'
+    if [[ ! -f $LOG_ROOT/remnanode/access.log ]]; then
+        warn 'Файл access.log пока не найден. Проверьте журнал Xray и том Docker.'
+    fi
+    confirm 'Запустить сторонний установщик от root?' || return 0
+    cd "$WORK" && download_script "$TBLOCKER_URL" "$WORK/tblocker.sh" || return 1
+    bash "$WORK/tblocker.sh" || return 1
+    systemctl --no-pager status tblocker
+)
+
+# Изменяем только стандартные секции IPv4. У неизвестного формата нет безопасного
+# автоматического преобразования: в этом случае оставляем файл нетронутым.
+build_icmp_rules() {
+    awk '
+        function finish() {
+            if (section == "input" && input_count && !source_quench)
+                print "-A ufw-before-input -p icmp --icmp-type source-quench -j DROP"
+            section = ""
+        }
+        /^# ok icmp codes? for INPUT[[:space:]]*$/ {
+            finish(); section = "input"; input_sections++; print; next
+        }
+        /^# ok icmp codes? for FORWARD[[:space:]]*$/ {
+            if (section == "input") { finish(); print "" }
+            section = "forward"; forward_sections++; print; next
+        }
+        section && $1 == "-A" && $2 == "ufw-before-" section &&
+            $3 == "-p" && $4 == "icmp" && $5 == "--icmp-type" &&
+            $7 == "-j" && ($8 == "ACCEPT" || $8 == "DROP") {
+                if (section == "input") {
+                    input_count++
+                    if ($6 == "source-quench") source_quench++
+                } else forward_count++
+                $8 = "DROP"
+                print; next
+        }
+        { finish(); print }
+        END {
+            finish()
+            if (input_sections != 1 || forward_sections != 1 || !input_count || !forward_count)
+                exit 1
+        }
+    ' "$1"
+}
+
+disable_icmp() {
+    local original staged="$WORK/before.rules"
+    if ! has ufw || [[ $(ufw_state) != active || ! -f $UFW_RULES ]]; then
+        fail 'Сначала настройте и включите UFW в пункте 4.'
+        return 1
+    fi
+    if ! build_icmp_rules "$UFW_RULES" > "$staged"; then
+        fail 'Стандартные блоки INPUT и FORWARD не найдены. Файл не изменён.'
+        return 1
+    fi
+    if cmp -s "$UFW_RULES" "$staged"; then
+        ok 'Правила ICMP уже настроены.'
+        return 0
+    fi
+    warn 'В блоках ICMP для INPUT и FORWARD (IPv4) ACCEPT сменится на DROP.'
+    warn 'Это затронет ping и служебные сообщения, в том числе определение MTU.'
+    confirm 'Изменить before.rules и перезагрузить правила UFW?' || return 0
+    if has iptables-restore; then iptables-restore --test --noflush < "$staged" || return 1; fi
+    original=$(backup_file "$UFW_RULES") || return 1
+    if cp -- "$staged" "$UFW_RULES" && ufw reload; then
+        ok 'Изменены правила ICMP для IPv4. UFW перезагружен.'
+    else
+        warn 'Ошибка UFW. Восстанавливаю предыдущие правила.'
+        if ! cp -p -- "$original" "$UFW_RULES" || ! ufw reload; then
+            warn "Проверьте UFW вручную! Копия: $original"
+        fi
+        return 1
+    fi
+}
+
+show_menu() {
+    printf '\n%s  maicontrol%s    v%s  /  Debian · Ubuntu\n' "$accent" "$reset" "$VERSION"
+    printf '  ────────────────────────────────────────────\n'
+    printf '%s  СЕРВЕР%s\n' "$accent" "$reset"
+    printf '   1   Сменить пароль root\n'
+    printf '   2   Обновить систему\n'
+    printf '   3   Изменить порт SSH\n'
+    printf '   4   Настроить и включить UFW\n'
+    printf '%s  НОДА И ОБСЛУЖИВАНИЕ%s\n' "$accent" "$reset"
+    printf '   5   Перезапустить RemnaNode\n'
+    printf '   6   Настроить cron или проверить расписание\n'
+    printf '   7   Установить RemnaNode\n'
+    printf '   8   Настроить logrotate и очистку логов\n'
+    printf '%s  ИНСТРУМЕНТЫ И СЕТЬ%s\n' "$accent" "$reset"
+    printf '   9   Установить multitest\n'
+    printf '  10   Ограничить торренты через tblocker\n'
+    printf '  11   Отключить ICMP в правилах UFW (IPv4)\n'
+    printf '  ────────────────────────────────────────────\n'
+    printf '   0   Выход\n\n'
+}
+
+run_action() {
+    case "$1" in
+        1) change_password ;;
+        2) update_system ;;
+        3) edit_ssh ;;
+        4) configure_ufw ;;
+        5) restart_node ;;
+        6) configure_cron ;;
+        7) install_node ;;
+        8) configure_logrotate ;;
+        9) install_multitest ;;
+        10) install_tblocker ;;
+        11) disable_icmp ;;
+        *) fail 'Выберите пункт от 0 до 11.' ;;
+    esac
+}
+
+menu_loop() {
+    local choice reply
+    while :; do
+        if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[H\033[2J'; fi
+        show_menu
+        ask choice '  Выберите пункт: ' || break
+        case "$choice" in
+            0|q|Q) break ;;
+            '') continue ;;
+        esac
+        printf '\n'
+        run_action "$choice" || warn 'Действие не завершено. Проверьте сообщения выше.'
+        printf '\n'
+        ask reply 'Вернуться в меню — Enter ' || break
+    done
+}
+
+main() {
+    if (( $# > 1 )); then
+        fail 'Слишком много аргументов. Справка: maicontrol --help'
+        return 2
+    fi
+    case "${1:-}" in
+        -h|--help)
+            printf '%s\n' 'maicontrol — меню для управления Debian/Ubuntu и RemnaNode.' \
+                '  maicontrol             Открыть меню' \
+                '  maicontrol --preview   Посмотреть меню без изменений' \
+                '  maicontrol --version   Показать версию' \
+                '  maicontrol uninstall   Удалить команду и сохранить настройки сервера' \
+                '  bash maicontrol.sh --install   Установить или обновить'
+            return 0 ;;
+        -v|--version) printf 'maicontrol %s\n' "$VERSION"; return 0 ;;
+        --preview) show_menu; return 0 ;;
+        ''|--install|uninstall) ;;
+        *) fail 'Неизвестный параметр. Справка: maicontrol --help'; return 2 ;;
+    esac
+    if [[ $OSTYPE != linux* ]] || ! has apt-get || ! has systemctl; then
+        fail 'Для работы нужны Debian или Ubuntu с APT и systemd. Просмотр: bash maicontrol.sh --preview'
+        return 1
+    fi
+    if [[ -z ${1:-} && ( ! -t 0 || ! -t 1 ) ]]; then
+        fail 'Для работы меню нужен интерактивный терминал.'
+        return 1
+    fi
+    if (( EUID != 0 )); then
+        if ! has sudo; then
+            fail 'Нет sudo. Войдите под root через su - и повторите команду.'
+            return 1
+        fi
+        # sudo обычно удаляет SSH_CONNECTION. Нужен порт текущей сессии для UFW.
+        exec sudo -- /usr/bin/env "SSH_CONNECTION=${SSH_CONNECTION:-}" /bin/bash "$0" "$@"
+    fi
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    case "${1:-}" in
+        --install) install_command "$0" maicontrol; return $? ;;
+        uninstall) uninstall_command; return $? ;;
+    esac
+    WORK=$(mktemp -d /tmp/maicontrol.XXXXXXXX) || return 1
+    trap 'rm -rf -- "${WORK:?}"' EXIT
+    menu_loop
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
