@@ -3,12 +3,15 @@
 set +x
 set -o pipefail
 
-VERSION=1.3.3
+VERSION=1.4.0
 BIN_DIR=/usr/local/bin
 BACKUP_DIR=/var/backups/maicontrol
 APT_STATE=/var/lib/apt
 SSH_CONFIG=/etc/ssh/sshd_config
 UFW_RULES=/etc/ufw/before.rules
+IPV6_CONF=/proc/sys/net/ipv6/conf
+IPV6_RULES=/etc/sysctl.d/99-zz-maicontrol-ipv6.conf
+IPV6_UNIT=/etc/systemd/system/maicontrol-ipv6.service
 NODE_DIR=/opt/remnanode
 LOG_ROOT=/var/log
 ROTATE_CONFIG=/etc/logrotate.d/remnanode
@@ -724,6 +727,134 @@ disable_icmp() {
     fi
 }
 
+# Значение all/disable_ipv6 не всегда совпадает с флагами интерфейсов.
+ipv6_state() {
+    local file value enabled=0 disabled=0
+    for file in "$IPV6_CONF"/*/disable_ipv6; do
+        case "$file" in
+            "$IPV6_CONF/all/disable_ipv6"|"$IPV6_CONF/default/disable_ipv6") continue ;;
+        esac
+        [[ -r $file ]] && read -r value < "$file" || return 1
+        case "$value" in
+            0) enabled=1 ;;
+            1) disabled=1 ;;
+            *) return 1 ;;
+        esac
+    done
+    if (( enabled && disabled )); then echo partial
+    elif (( enabled )); then echo enabled
+    elif (( disabled )); then echo disabled
+    else return 1
+    fi
+}
+
+write_ipv6_files() {
+    cat > "$WORK/ipv6.conf" <<'SYSCTL' || return 1
+# maicontrol
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.all.disable_ipv6 = 1
+SYSCTL
+    # Повторяем после настройки сети, если сетевой менеджер включил IPv6 при загрузке.
+    cat > "$WORK/maicontrol-ipv6.service" <<UNIT
+[Unit]
+Description=Apply maicontrol IPv6 settings after network setup
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=$IPV6_RULES
+ConditionPathExists=$IPV6_CONF/all/disable_ipv6
+
+[Service]
+Type=oneshot
+ExecStart=/sbin/sysctl -q -p $IPV6_RULES
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+disable_ipv6() (
+    local state file value expected unit=${IPV6_UNIT##*/} enabled=no
+    local added_rules=no added_unit=no enabling=no applying=no
+    local -a paths=() values=()
+    step 'Проверяю состояние IPv6 на сетевых интерфейсах...'
+    if ! state=$(ipv6_state) || [[ ! -r $IPV6_CONF/default/disable_ipv6 ]]; then
+        fail 'Параметры IPv6 недоступны. Изменений нет.'
+        return 1
+    fi
+    if [[ ${SSH_CONNECTION:-} == *:* || ${SSH_CLIENT:-} == *:* ]]; then
+        fail 'SSH использует IPv6. Подключитесь по IPv4 или через консоль хостинга.'
+        return 1
+    fi
+    write_ipv6_files || return 1
+    for file in "$IPV6_RULES" "$IPV6_UNIT"; do
+        expected="$WORK/ipv6.conf"
+        if [[ $file == "$IPV6_UNIT" ]]; then expected="$WORK/maicontrol-ipv6.service"; fi
+        if [[ -L $file ]] || { [[ -e $file ]] && ! cmp -s "$expected" "$file"; }; then
+            fail "Файл $file уже существует с другими настройками. Изменений нет."
+            return 1
+        fi
+    done
+    if [[ $(systemctl is-enabled "$unit" 2>/dev/null) == enabled ]]; then enabled=yes; fi
+    if [[ $state == disabled && $(<"$IPV6_CONF/default/disable_ipv6") == 1 &&
+          -f $IPV6_RULES && -f $IPV6_UNIT && $enabled == yes ]]; then
+        ok 'IPv6 уже выключен. Настройка сохранена для следующих загрузок.'
+        return 0
+    fi
+    warn 'Отключение удалит IPv6-адреса и маршруты на всех интерфейсах, включая lo.'
+    warn 'Продолжайте только через IPv4 или консоль. Проверьте доступность DNS и ноды по IPv4.'
+    confirm 'Отключить IPv6 сейчас и после перезагрузки?' || return 0
+    ensure_command sysctl procps || return 1
+    # Сохраняем флаги для отката. Сначала all, затем индивидуальные настройки.
+    paths=("$IPV6_CONF/all/disable_ipv6")
+    for file in "$IPV6_CONF"/*/disable_ipv6; do
+        if [[ $file != "${paths[0]}" ]]; then paths+=("$file"); fi
+    done
+    for file in "${paths[@]}"; do
+        if ! read -r value < "$file" || [[ $value != [01] ]]; then return 1; fi
+        values+=("$value")
+    done
+    # shellcheck disable=SC2329,SC2317 # Обработчик EXIT для незавершённых изменений.
+    rollback_ipv6() {
+        local i
+        warn 'Не удалось отключить IPv6. Отменяю изменения...'
+        if [[ $applying == yes ]]; then
+            for i in "${!paths[@]}"; do
+                file=${paths[i]}
+                if [[ -e $file && $(<"$file") != "${values[i]}" ]]; then
+                    printf '%s\n' "${values[i]}" > "$file" || warn "Проверьте $file."
+                fi
+            done
+            warn 'Проверьте адреса и маршруты IPv6. Для их восстановления может понадобиться перезапуск сети.'
+        fi
+        if [[ $enabling == yes ]]; then systemctl disable "$unit" || warn "Проверьте $unit."; fi
+        if [[ $added_unit == yes ]]; then rm -f -- "$IPV6_UNIT"; fi
+        if [[ $added_rules == yes ]]; then rm -f -- "$IPV6_RULES"; fi
+        if [[ $added_unit == yes ]]; then systemctl daemon-reload || warn 'Проверьте systemd.'; fi
+    }
+    trap rollback_ipv6 EXIT
+    step 'Сохраняю параметры IPv6 в sysctl.d и включаю их применение при загрузке...'
+    if [[ ! -e $IPV6_RULES ]]; then
+        install -D -m 0644 "$WORK/ipv6.conf" "$IPV6_RULES" || return 1
+        added_rules=yes
+    fi
+    if [[ ! -e $IPV6_UNIT ]]; then
+        install -D -m 0644 "$WORK/maicontrol-ipv6.service" "$IPV6_UNIT" || return 1
+        added_unit=yes
+    fi
+    systemctl daemon-reload || return 1
+    if [[ $enabled == no ]]; then
+        enabling=yes
+        systemctl enable "$unit" || return 1
+    fi
+    [[ $(systemctl is-enabled "$unit") == enabled ]] || return 1
+    step 'Отключаю IPv6 и проверяю каждый интерфейс...'
+    applying=yes
+    sysctl -q -p "$IPV6_RULES" || return 1
+    [[ $(ipv6_state) == disabled && $(<"$IPV6_CONF/default/disable_ipv6") == 1 ]] || return 1
+    trap - EXIT
+    ok 'IPv6 выключен. Настройка сохранена для следующих загрузок.'
+)
+
 screen_cols=80
 screen_rows=30
 
@@ -794,6 +925,7 @@ menu_labels=(
     'Отключить ICMP для IPv4'
     'Проверить обновление скрипта'
     'Удалить maicontrol'
+    'Отключить IPv6'
 )
 
 # В меню читаем только локальные данные. Не запускаем apt-get update при отрисовке.
@@ -869,39 +1001,48 @@ ufw_menu_item() {
     fi
 }
 
+ipv6_menu_item() {
+    local label=${menu_labels[14]} state
+    state=$(ipv6_state 2>/dev/null) || state=unknown
+    case "$state" in
+        enabled)  menu_item 14 "$label" 'IPv6 включён' 'вкл.' "$green" ;;
+        disabled) menu_item 14 "$label" 'IPv6 выключен' 'выкл.' "$red" ;;
+        partial)  menu_item 14 "$label" 'IPv6 включён частично' 'частично' "$yellow" ;;
+        *)        menu_item 14 "$label" 'Статус IPv6 недоступен' '?' "$dim" ;;
+    esac
+}
+
 show_menu() {
     measure_terminal
     show_banner
-    if (( screen_rows >= 26 )); then printf '\n'; fi
+    if (( screen_rows >= 27 )); then printf '\n'; fi
     section_title "$accent" 'СЕРВЕР'
     menu_item 1 "${menu_labels[1]}" 'без подтверждения' 'сразу'
     system_menu_item
     ssh_menu_item
     ufw_menu_item
-    if (( screen_rows >= 28 )); then printf '\n'; fi
+    if (( screen_rows >= 29 )); then printf '\n'; fi
     section_title "$violet" 'НОДА И ОБСЛУЖИВАНИЕ'
     menu_item 5 "${menu_labels[5]}" 'с обновлением или без'
     menu_item 6 "${menu_labels[6]}" 'cron · по средам в 03:00'
     menu_item 7 "${menu_labels[7]}" 'Docker Compose'
     menu_item 8 "${menu_labels[8]}" 'logrotate · очистка'
-    if (( screen_rows >= 28 )); then printf '\n'; fi
+    if (( screen_rows >= 29 )); then printf '\n'; fi
     section_title "$yellow" 'ИНСТРУМЕНТЫ И СЕТЬ'
     menu_item 9 "${menu_labels[9]}" 'диагностика сервера'
     menu_item 10 "${menu_labels[10]}" 'tblocker'
     menu_item 11 "${menu_labels[11]}" 'UFW · INPUT и FORWARD'
-    if (( screen_rows >= 30 )); then
-        printf '\n'
-        section_title "$green" 'MAICONTROL'
-    fi
+    if (( screen_rows >= 30 )); then printf '\n'; fi
     menu_item 12 "${menu_labels[12]}" 'maicontrol · GitHub'
     menu_item 13 "${menu_labels[13]}" 'с подтверждением'
-    if (( screen_rows >= 25 )); then printf '\n'; fi
+    ipv6_menu_item
+    if (( screen_rows >= 26 )); then printf '\n'; fi
     menu_item 0 "${menu_labels[0]}"
-    printf '\n'
+    if (( screen_rows >= 25 )); then printf '\n'; fi
 }
 
 run_action() {
-    if [[ $1 =~ ^([1-9]|1[0-3])$ ]]; then
+    if [[ $1 =~ ^([1-9]|1[0-4])$ ]]; then
         section_title "$accent" "$1  /  ${menu_labels[$1]}"
         printf '\n'
     fi
@@ -919,7 +1060,8 @@ run_action() {
         11) disable_icmp ;;
         12) update_maicontrol menu ;;
         13) uninstall_from_menu ;;
-        *) fail 'Выберите пункт от 0 до 13.' ;;
+        14) disable_ipv6 ;;
+        *) fail 'Выберите пункт от 0 до 14.' ;;
     esac
 }
 
@@ -928,7 +1070,7 @@ menu_loop() {
     while :; do
         if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[H\033[2J'; fi
         show_menu
-        ask choice "${bold}Выберите пункт${reset} ${accent}[0–13]${reset}  " || break
+        ask choice "${bold}Выберите пункт${reset} ${accent}[0–14]${reset}  " || break
         case "$choice" in
             0|q|Q) break ;;
             '') continue ;;
@@ -981,7 +1123,7 @@ main() {
             return 1
         fi
         # sudo обычно удаляет SSH_CONNECTION. Нужен порт текущей сессии для UFW.
-        exec sudo -- /usr/bin/env "SSH_CONNECTION=${SSH_CONNECTION:-}" /bin/bash "$0" "$@"
+        exec sudo -- /usr/bin/env "SSH_CONNECTION=${SSH_CONNECTION:-}" "SSH_CLIENT=${SSH_CLIENT:-}" /bin/bash "$0" "$@"
     fi
     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     case "${1:-}" in

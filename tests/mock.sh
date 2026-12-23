@@ -68,6 +68,21 @@ INSTALLER
         if [[ -f $TEST_AREA/upgrades ]]; then cat "$TEST_AREA/upgrades"; fi ;;
     apt-get)
         if [[ $* == 'dist-upgrade -y' ]]; then : > "$TEST_AREA/upgrades"; fi ;;
-    systemctl|logrotate) ;;
+    systemctl)
+        case "$*" in
+            'enable maicontrol-ipv6.service') echo enabled > "$TEST_AREA/ipv6-unit" ;;
+            'disable maicontrol-ipv6.service') echo disabled > "$TEST_AREA/ipv6-unit" ;;
+            'is-enabled maicontrol-ipv6.service')
+                if [[ -s $TEST_AREA/ipv6-unit ]]; then cat "$TEST_AREA/ipv6-unit"; else echo disabled; exit 1; fi ;;
+        esac ;;
+    sysctl)
+        [[ $* == "-q -p $TEST_AREA/sysctl.d/99-zz-maicontrol-ipv6.conf" ]] || exit 99
+        grep -Fxq 'net.ipv6.conf.default.disable_ipv6 = 1' "$3" || exit 1
+        grep -Fxq 'net.ipv6.conf.all.disable_ipv6 = 1' "$3" || exit 1
+        for flag in "$TEST_AREA"/ipv6/*/disable_ipv6; do
+            if [[ ${IGNORE_IFACE:-} == yes && $flag == */eth0/* ]]; then continue; fi
+            echo 1 > "$flag"
+        done ;;
+    logrotate) ;;
     *) exit 99 ;;
 esac

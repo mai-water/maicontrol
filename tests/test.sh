@@ -2,7 +2,7 @@
 # Локальная проверка без root, сети и настоящих системных служб.
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
-export NO_COLOR=1
+export NO_COLOR=1 LC_ALL=C.UTF-8
 source ./maicontrol.sh
 TEST_AREA=$(mktemp -d)
 export TEST_AREA
@@ -14,12 +14,16 @@ report_failure() {
 }
 trap 'report_failure "$LINENO"' ERR
 unset SSH_CONNECTION FAIL_COMMAND FAKE_UFW STOP_LOGS BUSY_PORT FAIL_STAGED MISSING_LISTENER UFW_REPLY
+unset SSH_CLIENT IGNORE_IFACE
 BIN_DIR=$TEST_AREA/local
 BACKUP_DIR=$TEST_AREA/backups
 APT_STATE=$TEST_AREA/apt
 WORK=$TEST_AREA/work
 SSH_CONFIG=$TEST_AREA/sshd_config
 UFW_RULES=$TEST_AREA/before.rules
+IPV6_CONF=$TEST_AREA/ipv6
+IPV6_RULES=$TEST_AREA/sysctl.d/99-zz-maicontrol-ipv6.conf
+IPV6_UNIT=$TEST_AREA/systemd/maicontrol-ipv6.service
 NODE_DIR=$TEST_AREA/node
 LOG_ROOT=$TEST_AREA/log
 ROTATE_CONFIG=$TEST_AREA/rotation
@@ -27,7 +31,7 @@ CALLS=$TEST_AREA/calls
 OUT=$TEST_AREA/output
 mkdir -p "$TEST_AREA/bin" "$WORK"
 export PATH="$TEST_AREA/bin:/usr/bin:/bin"
-for cmd in apt apt-get systemctl ufw sshd ss iptables-restore docker nano curl openssl chpasswd logrotate crontab; do
+for cmd in apt apt-get systemctl sysctl ufw sshd ss iptables-restore docker nano curl openssl chpasswd logrotate crontab; do
     install -m 755 tests/mock.sh "$TEST_AREA/bin/$cmd"
     [[ $(type -P "$cmd") == "$TEST_AREA/bin/$cmd" ]] || exit 1
 done
@@ -53,15 +57,15 @@ install_command ./maicontrol.sh maicontrol > "$OUT"
 check_line "$OUT" 'Установлено! Запуск: maicontrol'
 cmp ./maicontrol.sh "$BIN_DIR/maicontrol"
 bash "$BIN_DIR/maicontrol" --preview > "$OUT"
-[[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 14 ]]
+[[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 15 ]]
 grep -Fq '12)  Проверить обновление скрипта' "$OUT"
 grep -Fq '13)  Удалить maicontrol' "$OUT"
+grep -Fq '14)  Отключить IPv6' "$OUT"
 if grep -Fq $'\e[' "$OUT"; then exit 1; fi
 reject main --unknown
 pass 'Установка, предпросмотр и проверка аргументов'
 
 (
-    export LC_ALL=C.UTF-8
     COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
     grep -Fq 'без подтверждения' "$OUT"
     grep -Fq '██▄' "$OUT"
@@ -114,7 +118,7 @@ grep -Fq 'Обновление пропущено.' "$OUT"
 cmp "$installed" "$TEST_AREA/old"
 (
     # Имитируем обновление из другой сессии, пока открыто подтверждение.
-    # shellcheck disable=SC2329 # Вызывается из update_maicontrol.
+    # shellcheck disable=SC2329,SC2317 # Вызывается из update_maicontrol.
     confirm() { sed 's/^VERSION=.*/VERSION=2.0.0/' ./maicontrol.sh > "$BIN_DIR/maicontrol"; }
     reject run_action 12
     [[ $(script_version "$installed") == 2.0.0 ]]
@@ -163,7 +167,7 @@ grep -Fq 'Вернуться в меню — Enter...' "$OUT"
 menu_loop <<< $'13\n2\n\n0' > "$OUT" 2>&1
 grep -Fq 'maicontrol удалён' "$OUT"
 if grep -Fq 'Вернуться в меню' "$OUT"; then exit 1; fi
-[[ $(grep -Fc 'Выберите пункт [0–13]' "$OUT") == 1 ]]
+[[ $(grep -Fc 'Выберите пункт [0–14]' "$OUT") == 1 ]]
 [[ ! -e $installed && -s ./maicontrol.sh ]]
 check_line "$BIN_DIR/keep" 'keep'
 pass 'Пункт 13, отмена через Enter и 1, ошибка удаления и выход после подтверждения'
@@ -363,7 +367,6 @@ if [[ $OSTYPE == linux* && -x /usr/sbin/sshd ]] && has ssh-keygen; then
 fi
 
 (
-    export LC_ALL=C.UTF-8
     COLUMNS=80 LINES=24 FAKE_UFW=inactive show_menu </dev/null > "$OUT"
     grep -Eq '4\)  Настроить и включить UFW +UFW выключен$' "$OUT"
     COLUMNS=80 LINES=24 FAKE_UFW=$'active\n\nExample rule' show_menu </dev/null > "$OUT"
@@ -520,9 +523,62 @@ reject run_action 11 <<< 2
 check_line "$UFW_RULES" 'unrecognized'
 pass 'Изменение только двух блоков ICMP, повтор и откат UFW'
 
+reject run_action 14 <<< 2
+COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+grep -Fq 'Статус IPv6 недоступен' "$OUT"
+for iface in all default lo eth0; do
+    mkdir -p "$IPV6_CONF/$iface"
+    echo 0 > "$IPV6_CONF/$iface/disable_ipv6"
+done
+echo 1 > "$IPV6_CONF/all/disable_ipv6"
+[[ $(ipv6_state) == enabled ]]
+echo 1 > "$IPV6_CONF/lo/disable_ipv6"
+[[ $(ipv6_state) == partial ]]
+ipv6_menu_item > "$OUT"
+grep -Fq 'IPv6 включён частично' "$OUT"
+SSH_CONNECTION='2001:db8::1 5555 2001:db8::2 22' reject run_action 14 <<< 2
+grep -Fq 'Подключитесь по IPv4' "$OUT"
+SSH_CLIENT='2001:db8::1 5555 22' reject run_action 14 <<< 2
+run_action 14 <<< '' > "$OUT" 2>&1
+[[ ! -e $IPV6_RULES && ! -e $IPV6_UNIT ]]
+if grep -Eq '^(sysctl |systemctl enable )' "$CALLS"; then exit 1; fi
+pass 'Статус IPv6 по интерфейсам, защита SSH по IPv6 и отмена'
+
+mkdir -p "$TEST_AREA/sysctl.d"
+echo custom > "$IPV6_RULES"
+reject run_action 14 <<< 2
+check_line "$IPV6_RULES" custom
+rm -- "$IPV6_RULES"
+FAIL_COMMAND='systemctl enable maicontrol-ipv6.service' reject run_action 14 <<< 2
+[[ ! -e $IPV6_UNIT && ! -e $IPV6_RULES ]]
+IGNORE_IFACE=yes reject run_action 14 <<< 2
+[[ ! -e $IPV6_UNIT && ! -e $IPV6_RULES && $(ipv6_state) == partial ]]
+check_line "$IPV6_CONF/default/disable_ipv6" 0
+check_line "$TEST_AREA/ipv6-unit" disabled
+pass 'Сохранение чужой конфигурации и откат IPv6 при сбое systemd или частичном применении'
+
+SSH_CONNECTION='192.0.2.1 5555 192.0.2.2 22' run_action 14 <<< 2 > "$OUT" 2>&1
+[[ $(ipv6_state) == disabled ]]
+check_line "$TEST_AREA/ipv6-unit" enabled
+check_line "$IPV6_UNIT" 'After=network-online.target'
+check_line "$IPV6_UNIT" 'WantedBy=multi-user.target'
+check_line "$IPV6_UNIT" "ExecStart=/sbin/sysctl -q -p $IPV6_RULES"
+if [[ $OSTYPE == linux* ]] && has systemd-analyze; then
+    systemd-analyze verify "$IPV6_UNIT"
+fi
+run_action 14 </dev/null > "$OUT" 2>&1
+grep -Fq 'IPv6 уже выключен' "$OUT"
+[[ $(grep -c '^sysctl ' "$CALLS") == 1 ]]
+echo 0 > "$IPV6_CONF/eth0/disable_ipv6"
+sysctl -q -p "$IPV6_RULES"
+[[ $(ipv6_state) == disabled ]]
+ipv6_menu_item > "$OUT"
+grep -Fq 'IPv6 выключен' "$OUT"
+pass 'Отключение IPv6 по IPv4, автозагрузка, повторный запуск и применение сохранённых параметров'
+
 menu_loop <<< $'1\n\n2\n1\n\n42\n\n0' > "$OUT" 2>&1
 [[ $(grep -Fc 'Вернуться в меню — Enter...' "$OUT") == 3 ]]
-[[ $(grep -Fc 'Выберите пункт [0–13]' "$OUT") == 4 ]]
+[[ $(grep -Fc 'Выберите пункт [0–14]' "$OUT") == 4 ]]
 grep -Fq '1  /  Сменить пароль root' "$OUT"
 grep -Fq '2  /  Обновить систему' "$OUT"
 grep -Fq 'Обновляю списки пакетов...' "$OUT"
