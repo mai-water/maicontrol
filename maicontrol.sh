@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.7.0
+VERSION=1.7.1
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -908,16 +908,39 @@ install_multitest() {
         install_command "$WORK/multitest" multitest
 }
 
+# Меняем только знакомый запрос пути во временной копии. Не передаём
+# готовые ответы через stdin, чтобы остальные вопросы остались интерактивными.
+prepare_tblocker() {
+    local line prompt='read -p "Enter the path to the log file to monitor: " log_file_path'
+    line=$(grep -Fnx "$prompt" "$1" | cut -d: -f1) || line=''
+    if [[ ! $line =~ ^[0-9]+$ ]]; then
+        warn 'Запрос пути в установщике изменился. При необходимости введите /var/log/remnanode/access.log вручную.'
+        return 0
+    fi
+    {
+        head -n "$((line - 1))" "$1" || return 1
+        cat <<'LOG_PROMPT' || return 1
+printf '%s' '  Введите путь к логу Xray [/var/log/remnanode/access.log]: ' >&2
+IFS= read -r log_file_path || exit 1
+log_file_path=${log_file_path:-/var/log/remnanode/access.log}
+LOG_PROMPT
+        tail -n "+$((line + 1))" "$1" || return 1
+    } > "$1.new" || return 1
+    bash -n "$1.new" && mv -f -- "$1.new" "$1"
+}
+
 install_tblocker() (
     step 'Проверяю журнал доступа для tblocker...'
     printf '  Установщик tblocker: %s%s%s\n' "$accent" "$TBLOCKER_URL" "$reset"
-    printf 'Путь к журналу: /var/log/remnanode/access.log\nФайрвол: 1 — iptables.\n'
+    step 'В запросе пути нажмите Enter для /var/log/remnanode/access.log или укажите свой файл.'
+    step 'Файрвол — 1 для iptables.'
     if [[ ! -f $LOG_ROOT/remnanode/access.log ]]; then
         warn 'Файл access.log пока не найден. Проверьте журнал Xray и том Docker.'
     fi
     confirm 'Запустить сторонний установщик от root?' || return $?
     step 'Начинаю установку tblocker...'
     cd "$WORK" && download_script "$TBLOCKER_URL" "$WORK/tblocker.sh" || return 1
+    prepare_tblocker "$WORK/tblocker.sh" || return 1
     bash "$WORK/tblocker.sh" || return 1
     step 'Проверяю состояние службы tblocker...'
     systemctl --no-pager status tblocker
@@ -1237,28 +1260,33 @@ section_title() {
 
 menu_item() {
     local LC_ALL=C.UTF-8
-    local number=$1 label=$2 hint=${3:-} key=$green note=${5:-$dim}
+    local number=$1 label=$2 hint=${3:-} key=$green note=${5:-$dim} after_key=$reset
     # Оставляем место для статуса в узком терминале.
     if (( screen_cols < 51 )); then
         case "$label" in
             'Настроить и включить UFW') label='Включить UFW' ;;
             'Настроить ротацию логов') label='Ротация логов' ;;
-            'Проверить обновление скрипта') label='Проверить обновление' ;;
             'Отключить ICMP для IPv4') label='Отключить ICMPv4' ;;
             'Перезапустить RemnaNode') label='Рестарт RemnaNode' ;;
         esac
     fi
-    if [[ $number == 0 || $number == "$uninstall_item" ]]; then key=$red; fi
+    if [[ $number == 0 ]]; then key=$red; fi
+    if [[ $number == "$uninstall_item" ]]; then
+        # Один цвет для номера, названия и статуса до конца строки.
+        key=$red
+        after_key=''
+        note=''
+    fi
     if [[ $number == 3 ]]; then note=$accent; fi
-    printf '  %s%2s)%s  %s' "$key" "$number" "$reset" "$label"
+    printf '  %s%2s)%s  %s' "$key" "$number" "$after_key" "$label"
     if [[ -n $hint ]]; then
         if (( screen_cols >= 68 && ${#label} < 32 )); then
-            printf '%*s%s%s%s' "$((32 - ${#label}))" '' "$note" "$hint" "$reset"
+            printf '%*s%s%s' "$((32 - ${#label}))" '' "$note" "$hint"
         elif [[ -n ${4:-} ]]; then
-            printf ' %s· %s%s' "$note" "$4" "$reset"
+            printf ' %s· %s' "$note" "$4"
         fi
     fi
-    printf '\n'
+    printf '%s\n' "$reset"
 }
 
 # Одинаковые подписи в главном меню и перед выполнением действия.
@@ -1277,7 +1305,7 @@ menu_labels=(
     'Отключить ICMP для IPv4'
     'Включить BBR + CAKE'
     'Отключить IPv6'
-    'Проверить обновление скрипта'
+    'Обновление скрипта'
 )
 # Удаление всегда идёт после остальных действий, перед выходом.
 uninstall_item=${#menu_labels[@]}
@@ -1374,8 +1402,8 @@ icmp_menu_item() {
         state=$(build_icmp_rules "$UFW_RULES" status 2>/dev/null) || state=unknown
     fi
     case "$state" in
-        accept)   menu_item 11 "$label" 'ICMP разрешён в UFW' 'разрешён' "$green" ;;
-        drop)     menu_item 11 "$label" 'ICMP заблокирован в UFW' 'блок.' "$red" ;;
+        accept)   menu_item 11 "$label" 'ICMP разрешён в UFW' 'разрешён' "$red" ;;
+        drop)     menu_item 11 "$label" 'ICMP заблокирован в UFW' 'блок.' "$green" ;;
         mixed)    menu_item 11 "$label" 'ICMP частично заблокирован' 'частично' "$yellow" ;;
         missing)  menu_item 11 "$label" 'UFW не установлен' 'нет UFW' "$red" ;;
         inactive) menu_item 11 "$label" 'UFW выключен' 'UFW выкл.' "$yellow" ;;
@@ -1485,7 +1513,8 @@ bbr_menu_item() {
     elif [[ $cc == bbr || $queue == cake ]]; then
         menu_item 12 "$label" "Частично · $cc + $queue" 'частично' "$yellow"
     else
-        menu_item 12 "$label" "Выкл. · $cc + $queue" 'выкл.' "$red"
+        if (( screen_cols < 51 )); then label='BBR + CAKE'; fi
+        menu_item 12 "$label" "Сейчас · $cc + $queue" "$cc+$queue" "$red"
     fi
 }
 

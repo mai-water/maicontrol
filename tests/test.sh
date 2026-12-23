@@ -87,7 +87,7 @@ grep -Fq 'Не удалось установить maicontrol' "$OUT"
 cmp ./maicontrol.sh "$BIN_DIR/maicontrol"
 bash "$BIN_DIR/maicontrol" --preview > "$OUT"
 [[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 16 ]]
-grep -Fq '14)  Проверить обновление скрипта' "$OUT"
+grep -Fq '14)  Обновление скрипта' "$OUT"
 grep -Fq '12)  Включить BBR + CAKE' "$OUT"
 grep -Fq '13)  Отключить IPv6' "$OUT"
 grep -Fq '15)  Удалить maicontrol' "$OUT"
@@ -99,7 +99,7 @@ check_menu_tail() {
     # Обновление и удаление отделены от остальных действий одной пустой строкой.
     awk '
         /[0-9]+\)  / {previous = last; last = $1}
-        /14\)  Проверить обновление/ {gap = (prev_line == "" && previous == "13)"); update = NR}
+        /14\)  Обновление скрипта/ {gap = (prev_line == "" && previous == "13)"); update = NR}
         /15\)  Удалить maicontrol/ {item = $1; together = (NR == update + 1)}
         {prev_line = $0}
         END {exit !(gap && together && item == previous && last == "0)")}
@@ -125,7 +125,10 @@ check_menu_tail() {
         TERM=$mode set_palette
         COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
         grep -Fq "${green}13)${reset}  Отключить IPv6" "$OUT"
-        grep -Fq "${red}15)${reset}  Удалить maicontrol" "$OUT"
+        check_line "$OUT" "  ${red}15)  Удалить maicontrol              Установлен${reset}"
+        grep -Fq 'Сейчас · cubic + fq_codel' "$OUT"
+        screen_cols=40 installation_menu_item "$uninstall_item" maicontrol > "$OUT"
+        check_line "$OUT" "  ${red}15)  Удалить maicontrol · есть${reset}"
         return_prompt <<< '' > "$OUT" 2>&1
         [[ $(tail -n 1 "$OUT") == "  ${green}❯  ${bold}${accent}Вернуться в меню — Enter${reset}: " ]]
         if grep -Eq '(\[|;)(4[0-9]|10[0-7])(;|m)' "$OUT"; then exit 1; fi
@@ -812,10 +815,25 @@ check_cancel 9
 [[ $(grep -c '^curl ' "$CALLS") == 1 ]]
 FAIL_COMMAND=$(grep '^curl ' "$CALLS") reject run_action 9 <<< 2
 cmp "$BIN_DIR/multitest" "$WORK/saved"
-run_action 10 <<< 2 > "$OUT" 2>&1
+run_action 10 <<< $'2\n\ny\n1' > "$OUT" 2>&1
 check_line "$CALLS" 'mock installer'
+grep -Fq 'Введите путь к логу Xray [/var/log/remnanode/access.log]: ' "$OUT"
+check_line "$TEST_AREA/log-path" '/var/log/remnanode/access.log'
+check_line "$CALLS" 'create y'
+check_line "$CALLS" 'firewall 1'
 check_line "$CALLS" 'systemctl --no-pager status tblocker'
-pass 'Установщики multitest и tblocker без сетевых обращений'
+pass 'Установка multitest и путь tblocker по Enter с отдельными вопросами создания файла и файрвола'
+
+touch "$LOG_ROOT/remnanode/access.log"
+run_action 10 <<< $'2\n/var/log/custom xray/access.log\n2' > "$OUT" 2>&1
+check_line "$TEST_AREA/log-path" '/var/log/custom xray/access.log'
+check_line "$CALLS" 'firewall 2'
+if grep -q '^create ' "$CALLS"; then exit 1; fi
+printf '%s\n' 'read -r custom_path' > "$WORK/changed-installer"
+prepare_tblocker "$WORK/changed-installer" > "$OUT" 2>&1
+check_line "$WORK/changed-installer" 'read -r custom_path'
+grep -Fq 'введите /var/log/remnanode/access.log вручную' "$OUT"
+pass 'Собственный путь для tblocker и сохранение исходного запроса при изменении установщика'
 
 (
     TERM=xterm-256color set_palette
@@ -855,13 +873,21 @@ cat > "$UFW_RULES" <<'BEFORE'
 COMMIT
 BEFORE
 cp "$UFW_RULES" "$WORK/original"
-icmp_menu_item active > "$OUT"
-grep -Fq 'ICMP разрешён в UFW' "$OUT"
+check_icmp_color() (
+    TERM=xterm-256color set_palette
+    local color=$red
+    if [[ $1 == drop ]]; then color=$green; fi
+    if [[ $1 == mixed ]]; then color=$yellow; fi
+    screen_cols=80 icmp_menu_item active > "$OUT"
+    grep -Fq "$color$2${reset}" "$OUT"
+    screen_cols=40 icmp_menu_item active > "$OUT"
+    grep -Fq "${color}· $3${reset}" "$OUT"
+)
+check_icmp_color accept 'ICMP разрешён в UFW' 'разрешён'
 icmp_menu_item inactive > "$OUT"
 grep -Fq 'UFW выключен' "$OUT"
 sed 's/time-exceeded -j ACCEPT/time-exceeded -j DROP/' "$WORK/original" > "$UFW_RULES"
-icmp_menu_item active > "$OUT"
-grep -Fq 'ICMP частично заблокирован' "$OUT"
+check_icmp_color mixed 'ICMP частично заблокирован' 'частично'
 cp "$WORK/original" "$UFW_RULES"
 check_cancel 11
 cmp "$WORK/original" "$UFW_RULES"
@@ -874,8 +900,7 @@ run_action 11 <<< 2 > "$OUT" 2>&1
 [[ $(grep -c 'source-quench' "$UFW_RULES") == 1 ]]
 [[ $(grep -c 'DROP' "$UFW_RULES") == 3 ]]
 check_line "$UFW_RULES" '-A ufw-before-input -p icmp --icmp-type echo-reply -j ACCEPT'
-icmp_menu_item active > "$OUT"
-grep -Fq 'ICMP заблокирован в UFW' "$OUT"
+check_icmp_color drop 'ICMP заблокирован в UFW' 'блок.'
 echo 'unrecognized' > "$UFW_RULES"
 icmp_menu_item active > "$OUT"
 grep -Fq 'Статус ICMP недоступен' "$OUT"
@@ -884,7 +909,9 @@ check_line "$UFW_RULES" 'unrecognized'
 pass 'Изменение только двух блоков ICMP, повтор и откат UFW'
 
 bbr_menu_item > "$OUT"
-grep -Fq 'cubic + fq_codel' "$OUT"
+grep -Fq 'Сейчас · cubic + fq_codel' "$OUT"
+screen_cols=40 bbr_menu_item > "$OUT"
+grep -Fq 'BBR + CAKE · cubic+fq_codel' "$OUT"
 check_cancel 12
 check_cancel 12 ''
 FAIL_COMMAND='sysctl -n net.ipv4.tcp_congestion_control net.core.default_qdisc' reject run_action 12 <<< 2

@@ -62,6 +62,22 @@ case "$cmd" in
             cp "$TEST_AREA/remote.sh" "$2"
             exit 0
         fi
+        if [[ $3 == https://git.new/install ]]; then
+            cat > "$2" <<'TBLOCKER'
+#!/bin/bash
+set -eu
+echo "mock installer" >> "$TEST_AREA/calls"
+read -p "Enter the path to the log file to monitor: " log_file_path
+printf '%s\n' "$log_file_path" > "$TEST_AREA/log-path"
+if [[ ! -f $TEST_AREA/log/remnanode/access.log ]]; then
+    read -r -p "Create file? " create
+    echo "create $create" >> "$TEST_AREA/calls"
+fi
+read -r -p "Firewall: " firewall
+echo "firewall $firewall" >> "$TEST_AREA/calls"
+TBLOCKER
+            exit 0
+        fi
         cat > "$2" <<'INSTALLER'
 #!/bin/sh
 echo "mock installer" >> "$TEST_AREA/calls"
