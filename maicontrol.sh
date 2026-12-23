@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.2.0
+VERSION=1.3.0
 BIN_DIR=/usr/local/bin
 BACKUP_DIR=/var/backups/maicontrol
 SSH_CONFIG=/etc/ssh/sshd_config
@@ -115,7 +115,6 @@ script_version() {
     printf '%s\n' "$version"
 }
 
-reload_menu=no
 update_maicontrol() {
     local mode=$1 target="$BIN_DIR/maicontrol" candidate="$WORK/maicontrol.sh"
     local installed='' current latest newest
@@ -168,7 +167,7 @@ update_maicontrol() {
         return 1
     fi
     ok "maicontrol обновлён до v$latest."
-    if [[ $mode == menu ]]; then reload_menu=yes; fi
+    if [[ $mode == menu ]]; then menu_next='reload'; fi
 }
 
 uninstall_command() {
@@ -179,6 +178,17 @@ uninstall_command() {
     fi
     rm -- "$target" || return 1
     ok 'maicontrol удалён. Настройки сервера сохранены.'
+}
+
+uninstall_from_menu() {
+    warn "Будет удалён только $BIN_DIR/maicontrol."
+    step 'Настройки сервера, нода и резервные копии останутся на месте.'
+    if ! confirm 'Удалить maicontrol и закрыть меню?'; then
+        step 'Удаление отменено.'
+        return 0
+    fi
+    uninstall_command || return 1
+    menu_next='exit'
 }
 
 change_password() {
@@ -262,78 +272,137 @@ restart_ssh() {
     systemctl restart ssh
 }
 
-check_listeners() {
-    local port listeners
-    has ss || return 0
-    for port in "$@"; do
-        listeners=$(ss -H -ltnp "sport = :$port") || return 1
-        if [[ $listeners != *'"sshd"'* && $listeners != *'"systemd"'* ]]; then
-            fail "SSH не слушает порт $port. Проверьте ssh.socket и ListenAddress."
-            return 1
-        fi
-    done
+check_ssh_listener() {
+    local port=$1 mode=$2 listeners
+    listeners=$(ss -H -ltnp "sport = :$port") || return 1
+    if [[ $listeners == *'"sshd"'* || ( $mode == socket && $listeners == *'"systemd"'* ) ]]; then
+        return 0
+    fi
+    fail "SSH не слушает порт $port. Проверьте ssh.socket и ListenAddress."
+}
+
+# Подготавливаем копию для sshd. Если Port задан в стандартном Include,
+# меняем только его файл и проверяем весь конфиг с копиями остальных фрагментов.
+stage_ssh_port() {
+    local port=$1 dir="$SSH_CONFIG.d" shadow="$2.d" file
+    local source="$SSH_CONFIG" staged=$2
+    local pattern='^[[:space:]]*port([[:space:]]|=)'
+    if [[ -d $dir ]] && awk -v glob="$dir/*.conf" '
+        tolower($1) == "match" {exit}
+        tolower($1) == "include" && $2 == glob {found=1}
+        END {exit !found}
+    ' "$SSH_CONFIG"; then
+        for file in "$dir"/*.conf; do
+            [[ -f $file ]] || continue
+            if grep -Eiq "$pattern" "$file"; then
+                if [[ $source != "$SSH_CONFIG" ]] || grep -Eiq "$pattern" "$SSH_CONFIG"; then
+                    fail 'Port задан в нескольких файлах SSH. Настройки сохранены без изменений.'
+                    return 1
+                fi
+                source=$file
+            fi
+        done
+    fi
+    if [[ $source != "$SSH_CONFIG" ]]; then
+        mkdir -p "$shadow" || return 1
+        for file in "$dir"/*.conf; do
+            [[ -f $file ]] || continue
+            cp -- "$file" "$shadow/" || return 1
+        done
+        awk -v glob="$dir/*.conf" -v tmp="$shadow/*.conf" '
+            tolower($1) == "include" && $2 == glob { $2 = tmp }
+            { print }
+        ' "$SSH_CONFIG" > "$staged" || return 1
+        staged="$shadow/${source##*/}"
+    fi
+    # Вставляем глобальную директиву до Include и Match. Сохраняем комментарии.
+    awk -v port="$port" -v pattern="$pattern" '
+        BEGIN {print "Port " port}
+        tolower($0) ~ pattern {
+            if (match($0, /#.*/)) print substr($0, RSTART)
+            next
+        }
+        {print}
+    ' "$source" > "$staged" || return 1
+    printf '%s\n' "$source"
+}
+
+verify_ssh_port() {
+    sshd -t -f "$1" || return 1
+    if ! sshd -T -f "$1" | awk -v port="$2" '
+        $1 == "port" {seen=1; if ($2 != port) conflict=1}
+        $1 == "listenaddress" && $2 !~ (":" port "$") {conflict=1}
+        END {exit (!seen || conflict)}
+    '; then
+        fail "Не удалось задать единственный порт $2. Проверьте Include и ListenAddress."
+        return 1
+    fi
 }
 
 edit_ssh() {
-    local staged="$WORK/sshd_config" original old ports port busy state=inactive mode=service
-    local -a wanted added=()
+    local staged original source old port busy state=inactive mode=service
+    local ufw_result=''
     step 'Проверяю конфигурацию OpenSSH...'
     if [[ ! -f $SSH_CONFIG ]] || ! has sshd; then
         fail 'Не найден сервер OpenSSH.'
         return 1
     fi
-    ensure_command nano || return 1
     old=$(ssh_ports "$SSH_CONFIG") || return 1
-    printf '  Порты SSH сейчас: %s%s%s\n' "$green" "${old//$'\n'/, }" "$reset"
-    warn 'Оставьте эту сессию открытой. Разрешите новый порт и в панели хостинга.'
-    step 'Открываю копию sshd_config в nano. Сохранить — Ctrl+O, Enter. Выйти — Ctrl+X.'
-    # Редактируем копию: выход без сохранения и ошибки синтаксиса безопасны.
-    cp -- "$SSH_CONFIG" "$staged" && nano "$staged" || return 1
-    if cmp -s "$SSH_CONFIG" "$staged"; then
-        printf 'Файл не изменён.\n'
-        return 0
-    fi
-    step 'Проверяю синтаксис файла и доступность портов...'
-    sshd -t -f "$staged" || return 1
-    ports=$(ssh_ports "$staged") && [[ -n $ports ]] || return 1
-    mapfile -t wanted <<< "$ports"
-    for port in "${wanted[@]}"; do
-        valid_port "$port" || return 1
-        if ! grep -Fxq "$port" <<< "$old"; then
-            if has ss; then
-                busy=$(ss -H -ltn "sport = :$port") || return 1
-                if [[ -n $busy ]]; then
-                    fail "Порт $port уже занят. Изменения отменены."
-                    return 1
-                fi
-            fi
-            added+=("$port")
-        fi
-    done
-    if has ufw; then state=$(ufw_state) || return 1; fi
-    if systemctl is-active --quiet ssh.socket; then mode=socket; fi
-    printf 'После применения SSH должен слушать: %s\n' "${wanted[*]}"
-    if [[ $state == active && ${#added[@]} -gt 0 ]]; then
-        warn 'Для новых портов SSH будет добавлено разрешение в UFW для всех адресов.'
-    fi
-    confirm 'Применить изменения и перезапустить SSH?' || return 0
-    original=$(backup_file "$SSH_CONFIG") || return 1
-    if [[ $state == active ]]; then
-        for port in "${added[@]}"; do ufw allow "$port/tcp" || return 1; done
-    fi
-    step 'Применяю настройки и перезапускаю SSH...'
-    if cp -- "$staged" "$SSH_CONFIG" && sshd -t && restart_ssh "$mode" &&
-        check_listeners "${wanted[@]}"; then
-        ok "SSH перезапущен. Порты: ${wanted[*]}"
-        warn 'Перед выходом проверьте подключение из второго терминала.'
-    else
-        warn 'Не удалось применить SSH. Восстанавливаю предыдущий файл.'
-        if ! cp -p -- "$original" "$SSH_CONFIG" || ! restart_ssh "$mode"; then
-            warn "Проверьте SSH вручную! Копия: $original"
-        fi
-        warn 'Проверьте добавленные правила UFW.'
+    if ! valid_port "$old"; then
+        fail 'Нужен один действующий порт SSH. Настройки нескольких портов оставлены без изменений.'
         return 1
     fi
+    printf '  Текущий порт SSH: %s%s%s\n' "$green" "$old" "$reset"
+    warn 'Оставьте эту сессию открытой. Разрешите новый TCP-порт в панели хостинга.'
+    if has ufw; then state=$(ufw_state) || return 1; fi
+    if [[ $state == active ]]; then
+        warn 'UFW включён. Для нового порта будет разрешён вход со всех адресов.'
+    fi
+    port=$(read_port 'Новый порт SSH (Enter — оставить текущий)' "$old") || return 1
+    if [[ $port == "$old" ]]; then
+        ok "SSH остаётся на порту $old. Изменений нет."
+        return 0
+    fi
+    step "Проверяю, свободен ли TCP-порт $port..."
+    ensure_command ss iproute2 || return 1
+    busy=$(ss -H -ltn "sport = :$port") || return 1
+    if [[ -n $busy ]]; then
+        fail "Порт $port уже занят. Изменения отменены."
+        return 1
+    fi
+    step "Готовлю конфигурацию SSH для порта $port и проверяю её..."
+    staged=$(mktemp "$WORK/sshd_config.XXXXXXXX") || return 1
+    source=$(stage_ssh_port "$port" "$staged") || return 1
+    verify_ssh_port "$staged" "$port" || return 1
+    if [[ $source != "$SSH_CONFIG" ]]; then staged="$staged.d/${source##*/}"; fi
+    if systemctl is-active --quiet ssh.socket; then mode=socket; fi
+    original=$(backup_file "$source") || return 1
+    if [[ $state == active ]]; then
+        step "Разрешаю $port/tcp в UFW..."
+        ufw_result=$(LC_ALL=C ufw allow "$port/tcp") || return 1
+    fi
+    step 'Применяю настройки и перезапускаю SSH...'
+    if cp -- "$staged" "$source" && verify_ssh_port "$SSH_CONFIG" "$port" &&
+        restart_ssh "$mode" && check_ssh_listener "$port" "$mode"; then
+        ok "Порт SSH изменён: $old → $port."
+        warn "Проверьте вход на порт $port из второго терминала до закрытия этой сессии."
+        return 0
+    fi
+    warn 'Не удалось применить SSH. Восстанавливаю предыдущий файл.'
+    if ! cp -p -- "$original" "$source" || ! sshd -t -f "$SSH_CONFIG" ||
+        ! restart_ssh "$mode" || ! check_ssh_listener "$old" "$mode"; then
+        warn "Проверьте SSH вручную! Копия: $original"
+        if [[ $state == active ]]; then warn "До проверки доступа оставляю правило UFW для $port/tcp."; fi
+        return 1
+    fi
+    ok "Восстановлен прежний порт SSH $old."
+    # Не удаляем правило, если оно уже было хотя бы для одного семейства адресов.
+    if [[ $ufw_result == 'Rule added' || $ufw_result == $'Rule added\nRule added (v6)' ]]; then
+        ufw --force delete allow "$port/tcp" || warn "Проверьте правило UFW для $port/tcp."
+    elif [[ $state == active ]]; then
+        warn "Проверьте правило UFW для $port/tcp."
+    fi
+    return 1
 }
 
 configure_ufw() {
@@ -690,7 +759,7 @@ section_title() {
 menu_item() {
     local LC_ALL=C.UTF-8
     local number=$1 label=$2 hint=${3:-} key=$green note=$dim
-    if [[ $number == 0 ]]; then key=$red; fi
+    if [[ $number == 0 || $number == 13 ]]; then key=$red; fi
     if [[ $number == 1 ]]; then note=$yellow; fi
     printf '  %s%2s)%s  %s' "$key" "$number" "$reset" "$label"
     if [[ -n $hint ]]; then
@@ -718,36 +787,42 @@ menu_labels=(
     'Ограничить торренты'
     'Отключить ICMP для IPv4'
     'Проверить обновление скрипта'
+    'Удалить maicontrol'
 )
 
 show_menu() {
     measure_terminal
     show_banner
-    if (( screen_rows >= 25 )); then printf '\n'; fi
+    if (( screen_rows >= 26 )); then printf '\n'; fi
     section_title "$accent" 'СЕРВЕР'
     menu_item 1 "${menu_labels[1]}" 'без подтверждения'
     menu_item 2 "${menu_labels[2]}" 'APT · очистка пакетов'
-    menu_item 3 "${menu_labels[3]}" 'nano · проверка sshd'
+    menu_item 3 "${menu_labels[3]}" 'введите только новый порт'
     menu_item 4 "${menu_labels[4]}" 'SSH · HTTP · HTTPS · нода'
-    if (( screen_rows >= 27 )); then printf '\n'; fi
+    if (( screen_rows >= 28 )); then printf '\n'; fi
     section_title "$violet" 'НОДА И ОБСЛУЖИВАНИЕ'
     menu_item 5 "${menu_labels[5]}" 'с обновлением или без'
     menu_item 6 "${menu_labels[6]}" 'cron · по средам в 03:00'
     menu_item 7 "${menu_labels[7]}" 'Docker Compose'
     menu_item 8 "${menu_labels[8]}" 'logrotate · очистка'
-    if (( screen_rows >= 27 )); then printf '\n'; fi
+    if (( screen_rows >= 28 )); then printf '\n'; fi
     section_title "$yellow" 'ИНСТРУМЕНТЫ И СЕТЬ'
     menu_item 9 "${menu_labels[9]}" 'диагностика сервера'
     menu_item 10 "${menu_labels[10]}" 'tblocker'
     menu_item 11 "${menu_labels[11]}" 'UFW · INPUT и FORWARD'
+    if (( screen_rows >= 30 )); then
+        printf '\n'
+        section_title "$green" 'MAICONTROL'
+    fi
     menu_item 12 "${menu_labels[12]}" 'maicontrol · GitHub'
-    if (( screen_rows >= 22 )); then printf '\n'; fi
+    menu_item 13 "${menu_labels[13]}" 'с подтверждением'
+    if (( screen_rows >= 25 )); then printf '\n'; fi
     menu_item 0 "${menu_labels[0]}"
     printf '\n'
 }
 
 run_action() {
-    if [[ $1 =~ ^([1-9]|1[0-2])$ ]]; then
+    if [[ $1 =~ ^([1-9]|1[0-3])$ ]]; then
         section_title "$accent" "$1  /  ${menu_labels[$1]}"
         printf '\n'
     fi
@@ -764,16 +839,17 @@ run_action() {
         10) install_tblocker ;;
         11) disable_icmp ;;
         12) update_maicontrol menu ;;
-        *) fail 'Выберите пункт от 0 до 12.' ;;
+        13) uninstall_from_menu ;;
+        *) fail 'Выберите пункт от 0 до 13.' ;;
     esac
 }
 
 menu_loop() {
-    local choice
+    local choice menu_next='continue'
     while :; do
         if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[H\033[2J'; fi
         show_menu
-        ask choice "${bold}Выберите пункт${reset} ${accent}[0–12]${reset}  " || break
+        ask choice "${bold}Выберите пункт${reset} ${accent}[0–13]${reset}  " || break
         case "$choice" in
             0|q|Q) break ;;
             '') continue ;;
@@ -782,8 +858,9 @@ menu_loop() {
         if ! run_action "$choice"; then
             printf '  %s×  Действие не завершено. Проверьте сообщения выше.%s\n' "$red" "$reset" >&2
         fi
+        if [[ $menu_next == exit ]]; then break; fi
         return_prompt || break
-        if [[ $reload_menu == yes ]]; then
+        if [[ $menu_next == reload ]]; then
             # exec заменит текущий Bash, поэтому ловушка EXIT не сработает.
             rm -rf -- "${WORK:?}" || return 1
             exec /bin/bash "$BIN_DIR/maicontrol"

@@ -10,22 +10,33 @@ case "$cmd" in
     openssl) echo 'abc1234567890ABCdefghij123456789' ;;
     chpasswd) cat > "$TEST_AREA/password" ;;
     nano)
-        if [[ $1 == docker-compose.yml ]]; then
-            echo 'services: {}' > "$1"
-        elif [[ -n ${EDIT_PORT:-} ]]; then
-            printf 'Port %s\n' "$EDIT_PORT" > "$1"
-        fi ;;
+        [[ $1 == docker-compose.yml ]] || exit 1
+        echo 'services: {}' > "$1" ;;
     sshd)
         conf="$TEST_AREA/sshd_config"
         if [[ ${2:-} == -f ]]; then conf=$3; fi
-        if grep -q 'invalid' "$conf"; then exit 1; fi
-        if [[ $1 == -T ]]; then awk '$1 == "Port" {print "port", $2}' "$conf"; fi ;;
+        [[ $conf == "$TEST_AREA/"* ]] || exit 1
+        if [[ ${FAIL_STAGED:-} == yes && $conf == "$TEST_AREA/work/"* ]]; then exit 1; fi
+        if [[ $1 == -T ]]; then
+            files=("$conf")
+            if grep -Fxq "Include $conf.d/*.conf" "$conf"; then
+                shopt -s nullglob
+                files+=("$conf.d"/*.conf)
+            fi
+            awk '
+                tolower($1) == "port" {print "port", $2; found=1}
+                tolower($1) == "listenaddress" {print "listenaddress", $2}
+                END {if (!found) print "port 22"}
+            ' "${files[@]}"
+        fi ;;
     ss)
+        if [[ $2 == -ltnp && $3 == "sport = :${MISSING_LISTENER:-}" ]]; then exit 0; fi
         if [[ $2 == -ltnp || ${BUSY_PORT:-} == yes ]]; then
-            printf 'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=100,fd=3))\n'
+            printf 'LISTEN 0 128 0.0.0.0:%s 0.0.0.0:* users:(("sshd",pid=100,fd=3))\n' "${3##*:}"
         fi ;;
     ufw)
-        if [[ $* == status ]]; then echo "Status: ${FAKE_UFW:-active}"; fi ;;
+        if [[ $* == status ]]; then echo "Status: ${FAKE_UFW:-active}"; fi
+        if [[ $1 == allow ]]; then echo "${UFW_REPLY:-Rule added}"; fi ;;
     iptables-restore) cat >/dev/null ;;
     crontab)
         if [[ $1 == -l ]]; then

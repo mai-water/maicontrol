@@ -13,7 +13,7 @@ report_failure() {
     if [[ -f $TEST_AREA/output ]]; then cat "$TEST_AREA/output" >&3; fi
 }
 trap 'report_failure "$LINENO"' ERR
-unset SSH_CONNECTION FAIL_COMMAND EDIT_PORT FAKE_UFW STOP_LOGS BUSY_PORT
+unset SSH_CONNECTION FAIL_COMMAND FAKE_UFW STOP_LOGS BUSY_PORT FAIL_STAGED MISSING_LISTENER UFW_REPLY
 BIN_DIR=$TEST_AREA/local
 BACKUP_DIR=$TEST_AREA/backups
 WORK=$TEST_AREA/work
@@ -52,8 +52,9 @@ install_command ./maicontrol.sh maicontrol > "$OUT"
 check_line "$OUT" 'Установлено! Запуск: maicontrol'
 cmp ./maicontrol.sh "$BIN_DIR/maicontrol"
 bash "$BIN_DIR/maicontrol" --preview > "$OUT"
-[[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 13 ]]
+[[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 14 ]]
 grep -Fq '12)  Проверить обновление скрипта' "$OUT"
+grep -Fq '13)  Удалить maicontrol' "$OUT"
 if grep -Fq $'\e[' "$OUT"; then exit 1; fi
 reject main --unknown
 pass 'Установка, предпросмотр и проверка аргументов'
@@ -126,7 +127,7 @@ cmp "$installed" "$TEST_AREA/old"
 update_maicontrol cli </dev/null > "$OUT" 2>&1
 cmp "$installed" "$remote"
 [[ -x $installed && $(bash "$installed" --version) == 'maicontrol 1.10.0' ]]
-[[ $reload_menu == no ]]
+[[ ${menu_next:-continue} == continue ]]
 cp "$TEST_AREA/old" "$remote"
 update_maicontrol cli </dev/null > "$OUT" 2>&1
 grep -Fq 'Оставляю более новую локальную версию v1.10.0' "$OUT"
@@ -151,6 +152,22 @@ cmp "$installed" "$remote"
 pass 'Установка из пункта 12 и открытие новой версии по Enter'
 
 echo 'keep' > "$BIN_DIR/keep"
+menu_loop <<< $'13\n\n\n13\n1\n\n0' > "$OUT" 2>&1
+[[ $(grep -Fc 'Удаление отменено.' "$OUT") == 2 ]]
+cmp "$installed" "$remote"
+mkdir -p "$TEST_AREA/blocked-delete/maicontrol"
+BIN_DIR="$TEST_AREA/blocked-delete" menu_loop <<< $'13\n2\n\n0' > "$OUT" 2>&1
+grep -Fq 'Действие не завершено' "$OUT"
+grep -Fq 'Вернуться в меню — Enter...' "$OUT"
+menu_loop <<< $'13\n2\n\n0' > "$OUT" 2>&1
+grep -Fq 'maicontrol удалён' "$OUT"
+if grep -Fq 'Вернуться в меню' "$OUT"; then exit 1; fi
+[[ $(grep -Fc 'Выберите пункт [0–13]' "$OUT") == 1 ]]
+[[ ! -e $installed && -s ./maicontrol.sh ]]
+check_line "$BIN_DIR/keep" 'keep'
+pass 'Пункт 13, отмена через Enter и 1, ошибка удаления и выход после подтверждения'
+
+install_command ./maicontrol.sh maicontrol > "$OUT"
 reject main uninstall keep
 [[ -s $BIN_DIR/maicontrol ]]
 uninstall_command > "$OUT"
@@ -181,20 +198,103 @@ FAIL_COMMAND='apt-get update' reject run_action 2 <<< 2
 [[ $(grep -c reboot "$CALLS") == 1 ]]
 pass 'Обновление, выбор перезагрузки и остановка при ошибке'
 
-echo 'Port 22' > "$SSH_CONFIG"
-EDIT_PORT=invalid reject run_action 3 <<< 2
-check_line "$SSH_CONFIG" 'Port 22'
-EDIT_PORT=2222 BUSY_PORT=yes reject run_action 3 <<< 2
-check_line "$SSH_CONFIG" 'Port 22'
-if grep -q '^ufw allow' "$CALLS"; then exit 1; fi
-EDIT_PORT=2222 FAIL_COMMAND='systemctl restart ssh' reject run_action 3 <<< 2
-check_line "$SSH_CONFIG" 'Port 22'
-EDIT_PORT=2222 run_action 3 <<< 2 > "$OUT" 2>&1
+printf '#Port 22\nPasswordAuthentication no\nMatch User demo\n    AllowTcpForwarding no\n' > "$SSH_CONFIG"
+cp "$SSH_CONFIG" "$WORK/original-ssh"
+run_action 3 <<< '' > "$OUT" 2>&1
+run_action 3 <<< 22 > "$OUT" 2>&1
+reject run_action 3 <<< $'0\n-4\n65536\n22abc'
+BUSY_PORT=yes reject run_action 3 <<< 2222
+grep -Fq 'уже занят' "$OUT"
+FAIL_STAGED=yes reject run_action 3 <<< 2222
+cmp "$SSH_CONFIG" "$WORK/original-ssh"
+if grep -Eq '^(nano |ufw allow|systemctl restart)' "$CALLS"; then exit 1; fi
+pass 'SSH без изменений при отмене, неверном или занятом порте и ошибке проверки'
+
+FAIL_COMMAND='ufw allow 2222/tcp' reject run_action 3 <<< 2222
+cmp "$SSH_CONFIG" "$WORK/original-ssh"
+if grep -q '^systemctl restart' "$CALLS"; then exit 1; fi
+FAIL_COMMAND='systemctl restart ssh' reject run_action 3 <<< 2222
+cmp "$SSH_CONFIG" "$WORK/original-ssh"
+if grep -q 'delete allow' "$CALLS"; then exit 1; fi
+grep -Fq 'Проверьте SSH вручную' "$OUT"
+MISSING_LISTENER=2222 reject run_action 3 <<< 2222
+check_line "$CALLS" 'ufw --force delete allow 2222/tcp'
+pass 'Сбой UFW и откат файла SSH и нового правила при сбое службы'
+
+UFW_REPLY='Skipping adding existing rule' MISSING_LISTENER=2222 reject run_action 3 <<< 2222
+cmp "$SSH_CONFIG" "$WORK/original-ssh"
+grep -Fq 'Восстановлен прежний порт SSH 22' "$OUT"
+if grep -q 'delete allow' "$CALLS"; then exit 1; fi
+pass 'Откат при отсутствии нового слушателя без удаления существующего правила'
+
+run_action 3 <<< 2222 > "$OUT" 2>&1
+[[ $(grep -Fc 'Новый порт SSH' "$OUT") == 1 ]]
+if grep -Fq '2 — да' "$OUT" || grep -q '^nano ' "$CALLS"; then exit 1; fi
 check_line "$SSH_CONFIG" 'Port 2222'
+tail -n +2 "$SSH_CONFIG" | cmp - "$WORK/original-ssh"
 check_line "$CALLS" 'ufw allow 2222/tcp'
 check_line "$CALLS" 'systemctl restart ssh.socket'
 check_line "$CALLS" 'systemctl restart ssh'
-pass 'Проверка SSH, возврат к копии при сбое, смена порта с ssh.socket'
+check_line "$CALLS" 'ss -H -ltnp sport = :2222'
+pass 'Смена порта одним вводом, сохранение Match, UFW и ssh.socket'
+
+printf '  pOrT 2222 # note\nPermitRootLogin no\n' > "$SSH_CONFIG"
+FAKE_UFW=inactive FAIL_COMMAND='systemctl is-active --quiet ssh.socket' run_action 3 <<< $'080\n2200' > "$OUT" 2>&1
+check_line "$SSH_CONFIG" 'Port 2200'
+check_line "$SSH_CONFIG" '# note'
+check_line "$SSH_CONFIG" 'PermitRootLogin no'
+if grep -Eq '^(ufw allow|systemctl restart ssh.socket)' "$CALLS"; then exit 1; fi
+check_line "$CALLS" 'systemctl restart ssh'
+pass 'Замена существующей директивы, повтор ввода, неактивный UFW и ssh.service'
+
+printf 'Port 22\nPort 2200\n' > "$SSH_CONFIG"
+reject run_action 3 <<< 2222
+check_line "$SSH_CONFIG" 'Port 2200'
+printf 'Port 22\nListenAddress 127.0.0.1:22\n' > "$SSH_CONFIG"
+reject run_action 3 <<< 2222
+check_line "$SSH_CONFIG" 'Port 22'
+if grep -Eq '^(ufw allow|systemctl restart)' "$CALLS"; then exit 1; fi
+pass 'Защита настроек с несколькими портами и фиксированным ListenAddress'
+
+mkdir "$SSH_CONFIG.d"
+printf 'Include %s.d/*.conf\n#Port 22\n' "$SSH_CONFIG" > "$SSH_CONFIG"
+cp "$SSH_CONFIG" "$WORK/with-include"
+printf 'Port 2200\n' > "$SSH_CONFIG.d/10-port.conf"
+echo 'PasswordAuthentication no' > "$SSH_CONFIG.d/20-auth.conf"
+MISSING_LISTENER=2222 reject run_action 3 <<< 2222
+check_line "$SSH_CONFIG.d/10-port.conf" 'Port 2200'
+run_action 3 <<< 2222 > "$OUT" 2>&1
+cmp "$WORK/with-include" "$SSH_CONFIG"
+check_line "$SSH_CONFIG.d/10-port.conf" 'Port 2222'
+check_line "$SSH_CONFIG.d/20-auth.conf" 'PasswordAuthentication no'
+echo 'Port 2222' > "$SSH_CONFIG.d/30-second.conf"
+reject run_action 3 <<< 3333
+check_line "$SSH_CONFIG.d/10-port.conf" 'Port 2222'
+pass 'Смена порта и откат в sshd_config.d, защита от конфликтов Include'
+
+# На Linux проверяем синтаксис и итоговые параметры настоящим OpenSSH.
+# Конфигурация и ключ временные. Сетевой службе не передаём команд запуска.
+if [[ $OSTYPE == linux* && -x /usr/sbin/sshd ]] && has ssh-keygen; then
+    (
+        sshd() { /usr/sbin/sshd "$@"; }
+        config="$TEST_AREA/openssh"
+        mkdir "$config.d"
+        ssh-keygen -q -t ed25519 -N '' -C test -f "$TEST_AREA/host-key"
+        printf 'HostKey %s/host-key\nInclude %s.d/*.conf\n#Port 22\nMatch User demo\n    AllowTcpForwarding no\n' \
+            "$TEST_AREA" "$config" > "$config"
+        sshd -t -f "$config"
+        SSH_CONFIG="$config" stage_ssh_port 2222 "$WORK/main-test" > "$OUT"
+        verify_ssh_port "$WORK/main-test" 2222
+        printf 'Port 2222\n' > "$config.d/port.conf"
+        SSH_CONFIG="$config" stage_ssh_port 2200 "$WORK/include-test" > "$OUT"
+        verify_ssh_port "$WORK/include-test" 2200
+        [[ $(ssh_ports "$config") == 2222 ]]
+    )
+    pass 'Проверка подготовленных файлов настоящим sshd без запуска службы'
+    if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+        echo '::notice::OpenSSH проверил смену порта в sshd_config и sshd_config.d через sshd -t и -T.'
+    fi
+fi
 
 valid_port 1 && valid_port 65535
 for value in 0 65536 08 -3 1x '22;exit' ''; do reject valid_port "$value"; done
@@ -329,7 +429,7 @@ pass 'Изменение только двух блоков ICMP, повтор �
 
 menu_loop <<< $'1\n\n2\n1\n\n42\n\n0' > "$OUT" 2>&1
 [[ $(grep -Fc 'Вернуться в меню — Enter...' "$OUT") == 3 ]]
-[[ $(grep -Fc 'Выберите пункт [0–12]' "$OUT") == 4 ]]
+[[ $(grep -Fc 'Выберите пункт [0–13]' "$OUT") == 4 ]]
 grep -Fq '1  /  Сменить пароль root' "$OUT"
 grep -Fq '2  /  Обновить систему' "$OUT"
 grep -Fq 'Обновляю списки пакетов...' "$OUT"
