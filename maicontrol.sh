@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.8.0
+VERSION=1.8.1
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -1609,8 +1609,8 @@ ipv6_menu_item() {
     local label=${menu_labels[13]} state
     state=$(ipv6_state 2>/dev/null) || state=unknown
     case "$state" in
-        enabled)  menu_item 13 "$label" 'IPv6 включён' 'вкл.' "$green" ;;
-        disabled) menu_item 13 "$label" 'IPv6 выключен' 'выкл.' "$red" ;;
+        enabled)  menu_item 13 "$label" 'IPv6 включён' 'вкл.' "$red" ;;
+        disabled) menu_item 13 "$label" 'IPv6 выключен' 'выкл.' "$green" ;;
         partial)  menu_item 13 "$label" 'IPv6 включён частично' 'частично' "$yellow" ;;
         *)        menu_item 13 "$label" 'Статус IPv6 недоступен' '?' "$dim" ;;
     esac

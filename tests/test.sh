@@ -980,6 +980,17 @@ bbr_menu_item > "$OUT"
 grep -Fq 'BBR и CAKE включены' "$OUT"
 pass 'Применение BBR + CAKE, сохранение, повторный запуск и состояние при одном включённом параметре'
 
+check_ipv6_color() (
+    local mode
+    for mode in xterm xterm-256color; do
+        TERM=$mode set_palette
+        screen_cols=80 ipv6_menu_item > "$OUT"
+        grep -Fq "${!1}IPv6 $2${reset}" "$OUT"
+        screen_cols=40 ipv6_menu_item > "$OUT"
+        grep -Fq "${!1}· $3${reset}" "$OUT"
+    done
+)
+
 reject run_action 13 </dev/null
 grep -Fq '13  /  Отключить IPv6' "$OUT"
 COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
@@ -990,8 +1001,10 @@ for iface in all default lo eth0; do
 done
 echo 1 > "$IPV6_CONF/all/disable_ipv6"
 [[ $(ipv6_state) == enabled ]]
+check_ipv6_color red 'включён' 'вкл.'
 echo 1 > "$IPV6_CONF/lo/disable_ipv6"
 [[ $(ipv6_state) == partial ]]
+check_ipv6_color yellow 'включён частично' 'частично'
 ipv6_menu_item > "$OUT"
 grep -Fq 'IPv6 включён частично' "$OUT"
 SSH_CONNECTION='2001:db8::1 5555 2001:db8::2 22' reject run_action 13 </dev/null
@@ -1029,6 +1042,7 @@ grep -Fq 'IPv6 уже выключен' "$OUT"
 echo 0 > "$IPV6_CONF/eth0/disable_ipv6"
 sysctl -q -p "$IPV6_RULES"
 [[ $(ipv6_state) == disabled ]]
+check_ipv6_color green 'выключен' 'выкл.'
 ipv6_menu_item > "$OUT"
 grep -Fq 'IPv6 выключен' "$OUT"
 pass 'Отключение IPv6 по IPv4, автозагрузка, повторный запуск и применение сохранённых параметров'
