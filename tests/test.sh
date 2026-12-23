@@ -271,6 +271,17 @@ system_menu_item > "$OUT"
 grep -Fq 'Система обновлена' "$OUT"
 FAIL_COMMAND='apt list --upgradable' system_menu_item > "$OUT"
 grep -Fq 'Статус APT недоступен' "$OUT"
+(
+    # При тайм-ауте нельзя выдавать частичный результат за актуальную систему.
+    # shellcheck disable=SC2329,SC2317 # Подменяет timeout внутри apt_update_count.
+    timeout() {
+        printf '%s\n' "$*" > "$TEST_AREA/timeout-args"
+        return 124
+    }
+    system_menu_item > "$OUT"
+    check_line "$TEST_AREA/timeout-args" '4s apt list --upgradable'
+    grep -Fq 'Статус APT недоступен' "$OUT"
+)
 echo 'unexpected output' > "$TEST_AREA/upgrades"
 system_menu_item > "$OUT"
 grep -Fq 'Статус APT недоступен' "$OUT"
@@ -316,8 +327,18 @@ if grep -q '^systemctl reboot' "$CALLS"; then exit 1; fi
 pass 'Без перезагрузки при ошибке установки, очистки или выборе первого режима'
 
 if [[ $OSTYPE == linux* && -x /usr/bin/apt ]]; then
-    count=$(PATH=/usr/bin:/bin apt_update_count)
-    [[ $count =~ ^[0-9]+$ ]]
+    (
+        # На новой машине первое чтение индексов может занять больше 4 с.
+        # Здесь проверяем формат вывода APT, лимит самого меню проверен выше.
+        # shellcheck disable=SC2329,SC2317 # Подменяет timeout внутри apt_update_count.
+        timeout() {
+            [[ $1 == 4s && $2 == apt ]] || return 1
+            shift
+            command timeout 30s "$@"
+        }
+        count=$(PATH=/usr/bin:/bin apt_update_count)
+        [[ $count =~ ^[0-9]+$ ]]
+    )
     pass 'Чтение списка обновлений через системный apt без изменения пакетов'
 fi
 
