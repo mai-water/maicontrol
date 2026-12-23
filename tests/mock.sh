@@ -67,7 +67,7 @@ INSTALLER
         printf 'Listing...\n'
         if [[ -f $TEST_AREA/upgrades ]]; then cat "$TEST_AREA/upgrades"; fi ;;
     apt-get)
-        if [[ $* == 'dist-upgrade -y' ]]; then : > "$TEST_AREA/upgrades"; fi ;;
+        if [[ " $* " == *' dist-upgrade '* ]]; then : > "$TEST_AREA/upgrades"; fi ;;
     systemctl)
         case "$*" in
             'enable maicontrol-ipv6.service') echo enabled > "$TEST_AREA/ipv6-unit" ;;

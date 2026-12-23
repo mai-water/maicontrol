@@ -300,18 +300,19 @@ if grep -q '^apt-get ' "$CALLS"; then exit 1; fi
 pass 'Статус APT без установки пакетов, устаревшие и пустые списки, ошибки и число обновлений'
 
 touch -d '2 days ago' "$APT_STATE/periodic/update-success-stamp"
-run_action 2 <<< '' > "$OUT" 2>&1
+TERM=xterm-256color NO_COLOR='' run_action 2 <<< '' > "$OUT" 2>&1
 [[ $(grep -Fc '0 — отмена' "$OUT") == 1 ]]
 check_line "$CALLS" 'apt-get -o APT::Update::Error-Mode=any update'
-check_line "$CALLS" 'apt-get dist-upgrade -y'
-check_line "$CALLS" 'apt-get autoremove -y'
+check_line "$CALLS" 'apt-get -o Dpkg::Progress-Fancy=1 dist-upgrade -y'
+check_line "$CALLS" 'apt-get -o Dpkg::Progress-Fancy=1 autoremove -y'
 (
     TERM=xterm-256color set_palette
     COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
     grep -Fq "${green}Система обновлена${reset}" "$OUT"
 )
 if grep -q reboot "$CALLS"; then exit 1; fi
-run_action 2 <<< 2 > "$OUT" 2>&1
+TERM=xterm NO_COLOR='' run_action 2 <<< 2 > "$OUT" 2>&1
+[[ $(grep -Fc 'Dpkg::Progress-Fancy=1' "$CALLS") == 4 ]]
 check_line "$CALLS" 'systemctl reboot'
 FAIL_COMMAND='apt-get -o APT::Update::Error-Mode=any update' reject run_action 2 <<< 2
 COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
@@ -320,11 +321,17 @@ grep -Fq 'Ошибка обновления APT' "$OUT"
 [[ $(grep -c reboot "$CALLS") == 1 ]]
 pass 'Обновление, выбор перезагрузки и остановка при ошибке'
 
-FAIL_COMMAND='apt-get dist-upgrade -y' reject run_action 2 <<< 2
-FAIL_COMMAND='apt-get autoremove -y' reject run_action 2 <<< 2
+TERM=xterm NO_COLOR='' FAIL_COMMAND='apt-get -o Dpkg::Progress-Fancy=1 dist-upgrade -y' reject run_action 2 <<< 2
+if grep -q 'autoremove' "$CALLS"; then exit 1; fi
+TERM=xterm NO_COLOR='' FAIL_COMMAND='apt-get -o Dpkg::Progress-Fancy=1 autoremove -y' reject run_action 2 <<< 2
 run_action 2 <<< 1 > "$OUT" 2>&1
 if grep -q '^systemctl reboot' "$CALLS"; then exit 1; fi
 pass 'Без перезагрузки при ошибке установки, очистки или выборе первого режима'
+
+TERM=xterm NO_COLOR=1 run_action 2 <<< 1 > "$OUT" 2>&1
+TERM=dumb NO_COLOR='' run_action 2 <<< 1 > "$OUT" 2>&1
+[[ $(grep -Fc 'Dpkg::Progress-Fancy=0' "$CALLS") == 4 ]]
+pass 'Вывод без цветной полосы APT при NO_COLOR и TERM=dumb'
 
 if [[ $OSTYPE == linux* && -x /usr/bin/apt ]]; then
     (

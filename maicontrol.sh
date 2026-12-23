@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.5.2
+VERSION=1.5.3
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -230,7 +230,9 @@ PASSWORD
 
 apt_refresh_time=0
 update_system() {
-    local mode
+    local mode progress=1
+    # Полоса dpkg использует цвет и перемещение курсора в терминале.
+    if [[ -n ${NO_COLOR:-} || ${TERM:-} == dumb ]]; then progress=0; fi
     menu_item 1 'Обновить без перезагрузки'
     menu_item 2 'Обновить и сразу перезагрузить сервер'
     while :; do
@@ -248,9 +250,9 @@ update_system() {
     fi
     apt_refresh_time=${EPOCHSECONDS:-$(date +%s)}
     step 'Устанавливаю обновления системы...'
-    apt-get dist-upgrade -y || return 1
+    apt-get -o "Dpkg::Progress-Fancy=$progress" dist-upgrade -y || return 1
     step 'Удаляю ненужные зависимости...'
-    apt-get autoremove -y || return 1
+    apt-get -o "Dpkg::Progress-Fancy=$progress" autoremove -y || return 1
     ok 'Обновление системы завершено.'
     if [[ $mode == 2 ]]; then
         step 'Перезагружаю сервер...'
