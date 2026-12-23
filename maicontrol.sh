@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.8.1
+VERSION=1.8.2
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -67,24 +67,8 @@ field_hint() {
 }
 
 return_prompt() {
-    local reply
     printf '\n' >&2
-    read_input reply "${green}❯  ${bold}${accent}Вернуться в меню — Enter${reset}"
-}
-
-# Отказ сразу возвращает в меню без дополнительного Enter.
-confirm() {
-    local reply
-    printf '  %s\n' "$1" >&2
-    field_hint "${red}1 — нет${reset}  ${green}2 — да"
-    while :; do
-        ask_field reply 'Ваш ответ' || return $?
-        case "$reply" in
-            2) return 0 ;;
-            1|'') return "$CANCELLED" ;;
-            *) warn 'Введите 1, 2 или 0.' ;;
-        esac
-    done
+    read_input _ "${green}❯  ${bold}${accent}Вернуться в меню — Enter${reset}"
 }
 
 ensure_command() {
@@ -343,7 +327,7 @@ PASSWORD
 
 apt_refresh_time=0
 update_system() {
-    local mode progress=1 question='Установить обновления системы без перезагрузки?'
+    local mode progress=1
     # Полоса dpkg использует цвет и перемещение курсора в терминале.
     if [[ -n ${NO_COLOR:-} || ${TERM:-} == dumb ]]; then progress=0; fi
     menu_item 1 'Обновить без перезагрузки'
@@ -356,8 +340,6 @@ update_system() {
             *) warn 'Введите 1, 2 или 0.' ;;
         esac
     done
-    if [[ $mode == 2 ]]; then question='Установить обновления и сразу перезагрузить сервер?'; fi
-    confirm "$question" || return $?
     step 'Обновляю списки пакетов...'
     if ! apt-get -o APT::Update::Error-Mode=any update; then
         apt_refresh_time=-1

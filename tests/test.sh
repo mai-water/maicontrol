@@ -150,18 +150,15 @@ for item in 2 5; do
 done
 reject run_action 6 <<< 0
 [[ $(tail -n 1 "$OUT") == '  Выберите действие: ' ]]
-reject run_action 2 <<< $'1\n9\n0'
-[[ $(tail -n 1 "$OUT") == '  Ваш ответ: ' ]]
-[[ $(grep -Fc 'Ваш ответ: ' "$OUT") == 2 ]]
-pass 'Двоеточие и пробел перед вводом в меню, подменю и при повторном подтверждении'
+reject run_action 2 <<< $'9\n0'
+[[ $(tail -n 1 "$OUT") == '  Выберите режим: ' ]]
+[[ $(grep -Fc 'Выберите режим: ' "$OUT") == 2 ]]
+pass 'Двоеточие и пробел в меню, подменю и при повторном вводе режима'
 
 printf 'Port 22\n' > "$SSH_CONFIG"
 for item in 2 4 5 6; do check_cancel "$item"; done
-check_cancel 2 $'2\n0'
-grep -Fq 'сразу перезагрузить сервер?' "$OUT"
-check_cancel 2 $'1\n1'
-check_cancel 2 $'2\n'
-reject run_action 2 <<< 1
+check_cancel 2 $'9\n0'
+reject run_action 2 </dev/null
 check_cancel 6 ''
 check_cancel 4 $'22\n0'
 check_cancel 4 $'22\n3000\n0'
@@ -379,9 +376,9 @@ if grep -q '^apt-get ' "$CALLS"; then exit 1; fi
 pass 'Статус APT без установки пакетов, устаревшие и пустые списки, ошибки и число обновлений'
 
 touch -d '2 days ago' "$APT_STATE/periodic/update-success-stamp"
-TERM=xterm-256color NO_COLOR='' run_action 2 <<< $'\n2' > "$OUT" 2>&1
-[[ $(grep -Fc 'Ваш ответ: ' "$OUT") == 1 ]]
-grep -Fq 'Установить обновления системы без перезагрузки?' "$OUT"
+TERM=xterm-256color NO_COLOR='' run_action 2 <<< '' > "$OUT" 2>&1
+[[ $(grep -Fc 'Выберите режим: ' "$OUT") == 1 ]]
+if grep -Eq 'Ваш ответ:|Установить обновления' "$OUT"; then exit 1; fi
 check_line "$CALLS" 'apt-get -o APT::Update::Error-Mode=any update'
 check_line "$CALLS" 'apt-get -o Dpkg::Progress-Fancy=1 dist-upgrade -y'
 check_line "$CALLS" 'apt-get -o Dpkg::Progress-Fancy=1 autoremove -y'
@@ -391,25 +388,27 @@ check_line "$CALLS" 'apt-get -o Dpkg::Progress-Fancy=1 autoremove -y'
     grep -Fq "${green}Система обновлена${reset}" "$OUT"
 )
 if grep -q reboot "$CALLS"; then exit 1; fi
-TERM=xterm NO_COLOR='' run_action 2 <<< $'2\n2' > "$OUT" 2>&1
+TERM=xterm NO_COLOR='' run_action 2 <<< 2 > "$OUT" 2>&1
+[[ $(grep -Fc 'Выберите режим: ' "$OUT") == 1 ]]
+if grep -Eq 'Ваш ответ:|Установить обновления' "$OUT"; then exit 1; fi
 [[ $(grep -Fc 'Dpkg::Progress-Fancy=1' "$CALLS") == 4 ]]
 check_line "$CALLS" 'systemctl reboot'
-FAIL_COMMAND='apt-get -o APT::Update::Error-Mode=any update' reject run_action 2 <<< $'2\n2'
+FAIL_COMMAND='apt-get -o APT::Update::Error-Mode=any update' reject run_action 2 <<< 2
 COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
 grep -Fq 'Ошибка обновления APT' "$OUT"
 [[ $(grep -c 'dist-upgrade' "$CALLS") == 2 ]]
 [[ $(grep -c reboot "$CALLS") == 1 ]]
 pass 'Обновление, выбор перезагрузки и остановка при ошибке'
 
-TERM=xterm NO_COLOR='' FAIL_COMMAND='apt-get -o Dpkg::Progress-Fancy=1 dist-upgrade -y' reject run_action 2 <<< $'2\n2'
+TERM=xterm NO_COLOR='' FAIL_COMMAND='apt-get -o Dpkg::Progress-Fancy=1 dist-upgrade -y' reject run_action 2 <<< 2
 if grep -q 'autoremove' "$CALLS"; then exit 1; fi
-TERM=xterm NO_COLOR='' FAIL_COMMAND='apt-get -o Dpkg::Progress-Fancy=1 autoremove -y' reject run_action 2 <<< $'2\n2'
-run_action 2 <<< $'1\n2' > "$OUT" 2>&1
+TERM=xterm NO_COLOR='' FAIL_COMMAND='apt-get -o Dpkg::Progress-Fancy=1 autoremove -y' reject run_action 2 <<< 2
+run_action 2 <<< 1 > "$OUT" 2>&1
 if grep -q '^systemctl reboot' "$CALLS"; then exit 1; fi
 pass 'Без перезагрузки при ошибке установки, очистки или выборе первого режима'
 
-TERM=xterm NO_COLOR=1 run_action 2 <<< $'1\n2' > "$OUT" 2>&1
-TERM=dumb NO_COLOR='' run_action 2 <<< $'1\n2' > "$OUT" 2>&1
+TERM=xterm NO_COLOR=1 run_action 2 <<< 1 > "$OUT" 2>&1
+TERM=dumb NO_COLOR='' run_action 2 <<< 1 > "$OUT" 2>&1
 [[ $(grep -Fc 'Dpkg::Progress-Fancy=0' "$CALLS") == 4 ]]
 pass 'Вывод без цветной полосы APT при NO_COLOR и TERM=dumb'
 
@@ -1047,8 +1046,8 @@ ipv6_menu_item > "$OUT"
 grep -Fq 'IPv6 выключен' "$OUT"
 pass 'Отключение IPv6 по IPv4, автозагрузка, повторный запуск и применение сохранённых параметров'
 
-menu_loop <<< $'1\n\n2\n1\n2\n\n42\n\n0' > "$OUT" 2>&1
-[[ $(grep -Fc 'Ваш ответ: ' "$OUT") == 1 ]]
+menu_loop <<< $'1\n\n2\n1\n\n42\n\n0' > "$OUT" 2>&1
+if grep -Fq 'Ваш ответ: ' "$OUT"; then exit 1; fi
 [[ $(grep -Fc 'Вернуться в меню — Enter: ' "$OUT") == 3 ]]
 [[ $(grep -Fc 'Выберите пункт [0–15, A]: ' "$OUT") == 4 ]]
 grep -Fq '1  /  Сменить пароль root' "$OUT"
