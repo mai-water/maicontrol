@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.1.0
+VERSION=1.2.0
 BIN_DIR=/usr/local/bin
 BACKUP_DIR=/var/backups/maicontrol
 SSH_CONFIG=/etc/ssh/sshd_config
@@ -11,6 +11,7 @@ UFW_RULES=/etc/ufw/before.rules
 NODE_DIR=/opt/remnanode
 LOG_ROOT=/var/log
 ROTATE_CONFIG=/etc/logrotate.d/remnanode
+MAICONTROL_URL=https://raw.githubusercontent.com/mai-water/maicontrol/main/maicontrol.sh
 MULTITEST_URL=https://raw.githubusercontent.com/saveksme/multitest/master/multitest.sh
 TBLOCKER_URL=https://git.new/install
 DOCKER_URL=https://get.docker.com/
@@ -86,11 +87,11 @@ backup_file() {
 download_script() {
     ensure_command curl || return 1
     step 'Скачиваю скрипт и проверяю синтаксис...'
-    curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 \
         --retry 2 -o "$2" "$1" && [[ -s $2 ]] && bash -n "$2"
 }
 
-install_command() {
+replace_command() {
     local src=$1 name=$2 stage
     [[ -s $src && -f $src ]] && bash -n "$src" || return 1
     mkdir -p "$BIN_DIR" || return 1
@@ -99,7 +100,75 @@ install_command() {
         rm -f -- "$stage"
         return 1
     fi
-    ok "Установлено! Запуск: $name"
+}
+
+install_command() {
+    replace_command "$1" "$2" || return 1
+    ok "Установлено! Запуск: $2"
+}
+
+# Читаем номер как текст, не запускаем скачанный файл для проверки версии.
+script_version() {
+    local version
+    version=$(sed -n 's/^VERSION=//p' "$1") || return 1
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf '%s\n' "$version"
+}
+
+reload_menu=no
+update_maicontrol() {
+    local mode=$1 target="$BIN_DIR/maicontrol" candidate="$WORK/maicontrol.sh"
+    local installed='' current latest newest
+    if [[ -e $target ]] && ! installed=$(script_version "$target"); then
+        fail 'Не удалось определить установленную версию. Повторите установку по инструкции в README.'
+        return 1
+    fi
+    current=${installed:-$VERSION}
+    step "Проверяю обновления maicontrol на GitHub. Текущая версия — v$current."
+    if [[ $mode == menu ]] && ! has curl; then
+        confirm 'Для проверки нужен curl. Установить пакет?' || return 0
+    fi
+    if ! download_script "$MAICONTROL_URL" "$candidate"; then
+        fail 'Не удалось скачать или проверить maicontrol. Текущая версия сохранена.'
+        return 1
+    fi
+    if ! latest=$(script_version "$candidate") ||
+       [[ $(head -n 1 "$candidate") != '#!/bin/bash' ]] ||
+       ! grep -Fxq 'main() {' "$candidate" || [[ $(tail -n 1 "$candidate") != '# maicontrol EOF' ]]; then
+        fail 'Получен некорректный файл maicontrol. Текущая версия сохранена.'
+        return 1
+    fi
+    if [[ $current == "$latest" ]]; then
+        ok "У вас последняя версия maicontrol v$current."
+        return 0
+    fi
+    newest=$(printf '%s\n' "$current" "$latest" | LC_ALL=C sort -V | tail -n 1) || return 1
+    if [[ $newest != "$latest" ]]; then
+        warn "На GitHub версия v$latest. Оставляю более новую локальную версию v$current."
+        return 0
+    fi
+    ok "Доступно обновление maicontrol v$current → v$latest."
+    if [[ $mode == menu ]] && ! confirm "Установить maicontrol v$latest?"; then
+        step 'Обновление пропущено.'
+        return 0
+    fi
+    # Пока пользователь выбирал ответ, команду могли обновить или удалить в другой сессии.
+    if [[ -e $target ]]; then
+        if [[ $(script_version "$target") != "$installed" ]]; then
+            fail 'Установленная версия изменилась. Повторите проверку.'
+            return 1
+        fi
+    elif [[ -n $installed ]]; then
+        fail 'Команда maicontrol удалена во время проверки. Установка отменена.'
+        return 1
+    fi
+    step "Устанавливаю maicontrol v$latest..."
+    if ! replace_command "$candidate" maicontrol; then
+        fail 'Не удалось заменить maicontrol. Текущая версия сохранена.'
+        return 1
+    fi
+    ok "maicontrol обновлён до v$latest."
+    if [[ $mode == menu ]]; then reload_menu=yes; fi
 }
 
 uninstall_command() {
@@ -593,7 +662,7 @@ measure_terminal() {
 }
 
 show_banner() {
-    if (( screen_cols < 76 || screen_rows < 23 )); then
+    if (( screen_cols < 76 || screen_rows < 24 )); then
         printf '  %s[>_]%s  %smai%scontrol%s  %sv%s%s\n' \
             "$green" "$reset" "$green" "$accent" "$reset" "$violet" "$VERSION" "$reset"
         return
@@ -648,35 +717,37 @@ menu_labels=(
     'Установить multitest'
     'Ограничить торренты'
     'Отключить ICMP для IPv4'
+    'Проверить обновление скрипта'
 )
 
 show_menu() {
     measure_terminal
     show_banner
-    if (( screen_rows >= 24 )); then printf '\n'; fi
+    if (( screen_rows >= 25 )); then printf '\n'; fi
     section_title "$accent" 'СЕРВЕР'
     menu_item 1 "${menu_labels[1]}" 'без подтверждения'
     menu_item 2 "${menu_labels[2]}" 'APT · очистка пакетов'
     menu_item 3 "${menu_labels[3]}" 'nano · проверка sshd'
     menu_item 4 "${menu_labels[4]}" 'SSH · HTTP · HTTPS · нода'
-    if (( screen_rows >= 26 )); then printf '\n'; fi
+    if (( screen_rows >= 27 )); then printf '\n'; fi
     section_title "$violet" 'НОДА И ОБСЛУЖИВАНИЕ'
     menu_item 5 "${menu_labels[5]}" 'с обновлением или без'
     menu_item 6 "${menu_labels[6]}" 'cron · по средам в 03:00'
     menu_item 7 "${menu_labels[7]}" 'Docker Compose'
     menu_item 8 "${menu_labels[8]}" 'logrotate · очистка'
-    if (( screen_rows >= 26 )); then printf '\n'; fi
+    if (( screen_rows >= 27 )); then printf '\n'; fi
     section_title "$yellow" 'ИНСТРУМЕНТЫ И СЕТЬ'
     menu_item 9 "${menu_labels[9]}" 'диагностика сервера'
     menu_item 10 "${menu_labels[10]}" 'tblocker'
     menu_item 11 "${menu_labels[11]}" 'UFW · INPUT и FORWARD'
+    menu_item 12 "${menu_labels[12]}" 'maicontrol · GitHub'
     if (( screen_rows >= 22 )); then printf '\n'; fi
     menu_item 0 "${menu_labels[0]}"
     printf '\n'
 }
 
 run_action() {
-    if [[ $1 =~ ^([1-9]|10|11)$ ]]; then
+    if [[ $1 =~ ^([1-9]|1[0-2])$ ]]; then
         section_title "$accent" "$1  /  ${menu_labels[$1]}"
         printf '\n'
     fi
@@ -692,7 +763,8 @@ run_action() {
         9) install_multitest ;;
         10) install_tblocker ;;
         11) disable_icmp ;;
-        *) fail 'Выберите пункт от 0 до 11.' ;;
+        12) update_maicontrol menu ;;
+        *) fail 'Выберите пункт от 0 до 12.' ;;
     esac
 }
 
@@ -701,7 +773,7 @@ menu_loop() {
     while :; do
         if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[H\033[2J'; fi
         show_menu
-        ask choice "${bold}Выберите пункт${reset} ${accent}[0–11]${reset}  " || break
+        ask choice "${bold}Выберите пункт${reset} ${accent}[0–12]${reset}  " || break
         case "$choice" in
             0|q|Q) break ;;
             '') continue ;;
@@ -711,6 +783,11 @@ menu_loop() {
             printf '  %s×  Действие не завершено. Проверьте сообщения выше.%s\n' "$red" "$reset" >&2
         fi
         return_prompt || break
+        if [[ $reload_menu == yes ]]; then
+            # exec заменит текущий Bash, поэтому ловушка EXIT не сработает.
+            rm -rf -- "${WORK:?}" || return 1
+            exec /bin/bash "$BIN_DIR/maicontrol"
+        fi
     done
 }
 
@@ -725,12 +802,13 @@ main() {
                 '  maicontrol             Открыть меню' \
                 '  maicontrol --preview   Посмотреть меню без изменений' \
                 '  maicontrol --version   Показать версию' \
+                '  maicontrol update      Установить новую версию с GitHub, если она есть' \
                 '  maicontrol uninstall   Удалить команду и сохранить настройки сервера' \
                 '  bash maicontrol.sh --install   Установить или обновить'
             return 0 ;;
         -v|--version) printf 'maicontrol %s\n' "$VERSION"; return 0 ;;
         --preview) show_menu; return 0 ;;
-        ''|--install|uninstall) ;;
+        ''|--install|update|uninstall) ;;
         *) fail 'Неизвестный параметр. Справка: maicontrol --help'; return 2 ;;
     esac
     if [[ $OSTYPE != linux* ]] || ! has apt-get || ! has systemctl; then
@@ -756,9 +834,14 @@ main() {
     esac
     WORK=$(mktemp -d /tmp/maicontrol.XXXXXXXX) || return 1
     trap 'rm -rf -- "${WORK:?}"' EXIT
+    if [[ ${1:-} == update ]]; then
+        update_maicontrol cli
+        return $?
+    fi
     menu_loop
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     main "$@"
 fi
+# maicontrol EOF

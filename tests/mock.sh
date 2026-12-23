@@ -40,6 +40,10 @@ case "$cmd" in
     curl)
         while [[ $1 != -o ]]; do shift; done
         [[ $2 == "$TEST_AREA/"* ]] || exit 1
+        if [[ $3 == https://raw.githubusercontent.com/mai-water/maicontrol/main/maicontrol.sh ]]; then
+            cp "$TEST_AREA/remote.sh" "$2"
+            exit 0
+        fi
         cat > "$2" <<'INSTALLER'
 #!/bin/sh
 echo "mock installer" >> "$TEST_AREA/calls"

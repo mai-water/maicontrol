@@ -52,7 +52,8 @@ install_command ./maicontrol.sh maicontrol > "$OUT"
 check_line "$OUT" 'Установлено! Запуск: maicontrol'
 cmp ./maicontrol.sh "$BIN_DIR/maicontrol"
 bash "$BIN_DIR/maicontrol" --preview > "$OUT"
-[[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 12 ]]
+[[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 13 ]]
+grep -Fq '12)  Проверить обновление скрипта' "$OUT"
 if grep -Fq $'\e[' "$OUT"; then exit 1; fi
 reject main --unknown
 pass 'Установка, предпросмотр и проверка аргументов'
@@ -81,6 +82,74 @@ pass 'Меню 80×24 и 40×20, подсветка Enter и чистый выв
 
 bash "$BIN_DIR/maicontrol" --help > "$OUT"
 grep -q 'maicontrol uninstall' "$OUT"
+grep -q 'maicontrol update' "$OUT"
+reject main update extra
+
+remote="$TEST_AREA/remote.sh"
+installed="$BIN_DIR/maicontrol"
+cp ./maicontrol.sh "$remote"
+run_action 12 </dev/null > "$OUT" 2>&1
+grep -Fq "У вас последняя версия maicontrol v$VERSION." "$OUT"
+if grep -Fq '2 — да' "$OUT"; then exit 1; fi
+cmp "$installed" ./maicontrol.sh
+FAIL_COMMAND=$(grep '^curl ' "$CALLS") reject update_maicontrol cli
+grep -Fq 'Текущая версия сохранена' "$OUT"
+sed 's/^VERSION=.*/VERSION=invalid/' ./maicontrol.sh > "$remote"
+reject update_maicontrol cli
+sed '$d' ./maicontrol.sh > "$remote"
+reject update_maicontrol cli
+printf '#!/bin/bash\nVERSION=9.0.0\nmain() {\n# maicontrol EOF\n' > "$remote"
+reject update_maicontrol cli
+cmp "$installed" ./maicontrol.sh
+pass 'Актуальная версия, ошибка загрузки, неверная версия, обрыв и ошибка синтаксиса'
+
+sed 's/^VERSION=.*/VERSION=1.9.0/' ./maicontrol.sh > "$installed"
+cp "$installed" "$TEST_AREA/old"
+sed 's/^VERSION=.*/VERSION=1.10.0/' ./maicontrol.sh > "$remote"
+menu_loop <<< $'12\n1\n\n0' > "$OUT" 2>&1
+grep -Fq 'Доступно обновление maicontrol v1.9.0 → v1.10.0.' "$OUT"
+grep -Fq 'Обновление пропущено.' "$OUT"
+cmp "$installed" "$TEST_AREA/old"
+(
+    # Имитируем обновление из другой сессии, пока открыто подтверждение.
+    # shellcheck disable=SC2329 # Вызывается из update_maicontrol.
+    confirm() { sed 's/^VERSION=.*/VERSION=2.0.0/' ./maicontrol.sh > "$BIN_DIR/maicontrol"; }
+    reject run_action 12
+    [[ $(script_version "$installed") == 2.0.0 ]]
+)
+cp "$TEST_AREA/old" "$installed"
+mkdir "$TEST_AREA/blocked"
+install -m 755 tests/mock.sh "$TEST_AREA/blocked/mv"
+PATH="$TEST_AREA/blocked:$PATH" reject update_maicontrol cli
+grep -q '^mv ' "$CALLS"
+cmp "$installed" "$TEST_AREA/old"
+update_maicontrol cli </dev/null > "$OUT" 2>&1
+cmp "$installed" "$remote"
+[[ -x $installed && $(bash "$installed" --version) == 'maicontrol 1.10.0' ]]
+[[ $reload_menu == no ]]
+cp "$TEST_AREA/old" "$remote"
+update_maicontrol cli </dev/null > "$OUT" 2>&1
+grep -Fq 'Оставляю более новую локальную версию v1.10.0' "$OUT"
+[[ $(script_version "$installed") == 1.10.0 ]]
+pass 'Отказ от обновления, ошибка замены, автоматическая установка и защита от отката'
+
+cat > "$remote" <<'UPDATE'
+#!/bin/bash
+VERSION=1.11.0
+main() {
+    echo "Новое меню $VERSION"
+}
+main "$@"
+# maicontrol EOF
+UPDATE
+mkdir "$TEST_AREA/restart"
+(WORK="$TEST_AREA/restart" menu_loop <<< $'12\n2\n\n') > "$OUT" 2>&1
+grep -Fq 'Вернуться в меню — Enter...' "$OUT"
+grep -Fq 'Новое меню 1.11.0' "$OUT"
+[[ ! -e $TEST_AREA/restart ]]
+cmp "$installed" "$remote"
+pass 'Установка из пункта 12 и открытие новой версии по Enter'
+
 echo 'keep' > "$BIN_DIR/keep"
 reject main uninstall keep
 [[ -s $BIN_DIR/maicontrol ]]
@@ -260,7 +329,7 @@ pass 'Изменение только двух блоков ICMP, повтор �
 
 menu_loop <<< $'1\n\n2\n1\n\n42\n\n0' > "$OUT" 2>&1
 [[ $(grep -Fc 'Вернуться в меню — Enter...' "$OUT") == 3 ]]
-[[ $(grep -Fc 'Выберите пункт [0–11]' "$OUT") == 4 ]]
+[[ $(grep -Fc 'Выберите пункт [0–12]' "$OUT") == 4 ]]
 grep -Fq '1  /  Сменить пароль root' "$OUT"
 grep -Fq '2  /  Обновить систему' "$OUT"
 grep -Fq 'Обновляю списки пакетов...' "$OUT"
