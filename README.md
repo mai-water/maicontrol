@@ -28,12 +28,6 @@ curl -fsSL https://raw.githubusercontent.com/mai-water/maicontrol/main/maicontro
 
 ### Запуск
 
-Скрипт установит команду в `/usr/local/bin/maicontrol` и напишет
-
-```text
-Установлено! Запуск: maicontrol
-```
-
 Откройте меню из любого каталога
 
 ```bash
