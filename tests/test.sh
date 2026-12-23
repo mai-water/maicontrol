@@ -123,7 +123,7 @@ check_menu_tail() {
         grep -Fq "${green}❯  ${bold}${accent}Вернуться в меню — Enter...${reset}" "$OUT"
         if grep -Eq '(\[|;)(4[0-9]|10[0-7])(;|m)' "$OUT"; then exit 1; fi
         [[ $(read_port 'Порт' 2222 <<< '' 2>/dev/null) == 2222 ]]
-        [[ $(read_port 'Введите новый порт' 2222 'Enter — без изменений' <<< '' 2>"$OUT") == 2222 ]]
+        [[ $(read_port 'Введите новый порт' 2222 <<< '' 2>"$OUT") == 2222 ]]
         [[ $(tail -n 1 "$OUT") == '  Введите новый порт [2222]: ' ]]
     done
 )
@@ -141,6 +141,24 @@ if grep -Fvx "sshd -T -f $SSH_CONFIG" "$CALLS"; then exit 1; fi
 [[ ! -e $ROTATE_CONFIG && ! -e $NODE_DIR && ! -e $LOG_ROOT ]]
 cmp ./maicontrol.sh "$BIN_DIR/maicontrol"
 pass 'Отмена до запуска, в подменю, при настройке cron и на каждом шаге UFW'
+
+check_ufw_prompts() {
+    local SSH_CONFIG="$TEST_AREA/ufw-sshd_config"
+    printf 'Port 77\n' > "$SSH_CONFIG"
+    reject run_action 4 <<< 0
+    [[ $(tail -n 2 "$OUT") == $'  ❯ Enter — принять порт в скобках  0 — отмена\n  Введите порт SSH [77]: ' ]]
+    SSH_CONNECTION='192.0.2.1 40000 192.0.2.2 22' reject run_action 4 <<< $'\n0'
+    grep -Fq 'Сохраню доступ и к порту текущей сессии (22).' "$OUT"
+    [[ $(tail -n 1 "$OUT") == '  Введите порт RemnaNode: ' ]]
+    reject run_action 4 <<< $'\n5554\n0'
+    [[ $(tail -n 1 "$OUT") == *'  Введите IPv4-адрес панели Remnawave: ' ]]
+    [[ $(grep -Fc '0 — отмена' "$OUT") == 1 ]]
+    FAIL_COMMAND="sshd -T -f $SSH_CONFIG" reject run_action 4 <<< 0
+    [[ $(tail -n 2 "$OUT") == $'  ❯ 0 — отмена\n  Введите порт SSH: ' ]]
+    if grep -q '^ufw ' "$CALLS"; then exit 1; fi
+}
+check_ufw_prompts
+pass 'UFW показывает подсказку один раз и оставляет курсор после двоеточия во всех трёх полях'
 
 bash "$BIN_DIR/maicontrol" --help > "$OUT"
 grep -q 'maicontrol uninstall' "$OUT"

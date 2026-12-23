@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.5.5
+VERSION=1.5.6
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -43,22 +43,27 @@ warn() { printf '  %s!  %s%s\n' "$yellow" "$*" "$reset" >&2; }
 fail() { printf '  %s×  %s%s\n' "$red" "$*" "$reset" >&2; return 1; }
 has()  { command -v "$1" >/dev/null 2>&1; }
 
-ask() {
-    printf '  %s❯%s %s' "$green" "$reset" "$2" >&2
-    IFS= read -r "$1"
-}
-
-ask_action() {
-    local cancel="${violet}0 — отмена${reset}" prompt
-    if [[ -n ${3:-} ]]; then
-        prompt="${accent}$3${reset}  $cancel"$'\n'"  $2: "
-    else
-        prompt="$2  $cancel  "
-    fi
-    ask "$1" "$prompt" || return "$CANCELLED"
+read_action() {
+    IFS= read -r "$1" || return "$CANCELLED"
     case "${!1}" in
         0|q|Q) return "$CANCELLED" ;;
     esac
+}
+
+ask_action() {
+    printf '  %s❯%s %s  %s0 — отмена%s  ' "$green" "$reset" "$2" "$violet" "$reset" >&2
+    read_action "$1"
+}
+
+field_hint() {
+    printf '  %s❯%s ' "$green" "$reset" >&2
+    if [[ -n ${1:-} ]]; then printf '%s%s%s  ' "$accent" "$1" "$reset" >&2; fi
+    printf '%s0 — отмена%s\n' "$violet" "$reset" >&2
+}
+
+ask_field() {
+    printf '  %s: ' "$2" >&2
+    read_action "$1"
 }
 
 start_action() {
@@ -285,7 +290,7 @@ read_port() {
     local title=$1 fallback=$2 port suffix=''
     [[ -z $fallback ]] || suffix=" [$fallback]"
     while :; do
-        ask_action port "$title$suffix" "${3:-}" || return $?
+        ask_field port "$title$suffix" || return $?
         port=${port:-$fallback}
         if valid_port "$port"; then
             printf '%s\n' "$port"
@@ -404,7 +409,8 @@ edit_ssh() {
     if [[ $state == active ]]; then
         warn 'UFW включён. Для нового порта будет разрешён вход со всех адресов.'
     fi
-    port=$(read_port 'Введите новый порт' "$old" 'Enter — без изменений') || return $?
+    field_hint 'Enter — без изменений'
+    port=$(read_port 'Введите новый порт' "$old") || return $?
     if [[ $port == "$old" ]]; then
         ok "SSH остаётся на порту $old. Изменений нет."
         return 0
@@ -460,20 +466,23 @@ configure_ufw() {
         current=${SSH_CONNECTION##* }
         valid_port "$current" || current=''
     fi
-    [[ -z $detected ]] || printf 'Порты из настроек SSH: %s\n' "${detected//$'\n'/, }"
-    ssh_port=$(read_port 'Порт SSH' "${detected%%$'\n'*}") || return $?
+    if [[ $detected == *$'\n'* ]]; then
+        printf '  Порты из настроек SSH: %s\n' "${detected//$'\n'/, }"
+    fi
+    field_hint "${detected:+Enter — принять порт в скобках}"
+    ssh_port=$(read_port 'Введите порт SSH' "${detected%%$'\n'*}") || return $?
     allowed=("$ssh_port")
     if [[ -n $current && $current != "$ssh_port" ]]; then
         allowed+=("$current")
         warn "Сохраню доступ и к порту текущей сессии ($current)."
     fi
     while :; do
-        node_port=$(read_port 'Порт RemnaNode' '') || return $?
+        node_port=$(read_port 'Введите порт RemnaNode' '') || return $?
         if [[ " 80 443 ${allowed[*]} " != *" $node_port "* ]]; then break; fi
         warn 'Порт ноды должен отличаться от общедоступных портов SSH, HTTP и HTTPS.'
     done
     while :; do
-        ask_action panel_ip 'IPv4-адрес панели Remnawave' || return $?
+        ask_field panel_ip 'Введите IPv4-адрес панели Remnawave' || return $?
         if valid_panel_ipv4 "$panel_ip"; then break; fi
         warn 'Введите один IPv4-адрес панели без порта, маски подсети и ведущих нулей.'
     done
@@ -1132,7 +1141,9 @@ menu_loop() {
     while :; do
         if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[H\033[2J'; fi
         show_menu
-        ask choice "${bold}Выберите пункт${reset} ${accent}[0–$uninstall_item]${reset}  " || break
+        printf '  %s❯%s %sВыберите пункт%s %s[0–%s]%s  ' \
+            "$green" "$reset" "$bold" "$reset" "$accent" "$uninstall_item" "$reset" >&2
+        IFS= read -r choice || break
         case "$choice" in
             0|q|Q) break ;;
             '') continue ;;
