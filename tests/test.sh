@@ -62,14 +62,23 @@ check_cancel() (
     {
         menu_loop > "$OUT" 2>&1
         read -r end
-    } <<< "$1"$'\n'"${2:-0}"$'\n0\nend'
+    } <<< "$1"$'\n'"${2-0}"$'\n0\nend'
     [[ $end == end && $(grep -Fc 'Выберите пункт [0–14]' "$OUT") == 2 ]]
     grep -Fq '0 — отмена' "$OUT"
     if grep -Eq 'Вернуться в меню|Действие не завершено|Нужен номер порта' "$OUT"; then exit 1; fi
 )
 
-install_command ./maicontrol.sh maicontrol > "$OUT"
+# Проверяем команды установки из README без запуска APT, curl или установщика.
+awk '/^### Запуск$/ { exit } /^```bash$/ { code=1; next } /^```$/ { code=0 } code' README.md > "$WORK/install-examples"
+[[ $(grep -c '^ *curl .*--connect-timeout 10 --max-time 45 ' "$WORK/install-examples") == 2 ]]
+bash -n "$WORK/install-examples"
+pass 'Синтаксис обоих вариантов установки из README и ограничения времени загрузки'
+
+install_command ./maicontrol.sh maicontrol > "$OUT" 2>&1
+grep -Fq 'Проверяю файл и устанавливаю maicontrol...' "$OUT"
 check_line "$OUT" 'Установлено! Запуск: maicontrol'
+reject install_command "$TEST_AREA/absent.sh" maicontrol
+grep -Fq 'Не удалось установить maicontrol' "$OUT"
 cmp ./maicontrol.sh "$BIN_DIR/maicontrol"
 bash "$BIN_DIR/maicontrol" --preview > "$OUT"
 [[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 15 ]]
@@ -119,9 +128,9 @@ check_menu_tail() {
 pass 'Меню 80×24 и 40×20, подсветка Enter и чистый вывод без ANSI'
 
 printf 'Port 22\n' > "$SSH_CONFIG"
-for item in 1 2 4 5 6 7 8 9 10 12 14; do check_cancel "$item"; done
+for item in 1 2 4 5 6 10 14; do check_cancel "$item"; done
 check_cancel 1 $'2\n0'
-check_cancel 6 $'1\n0'
+check_cancel 6 ''
 check_cancel 4 $'22\n0'
 check_cancel 4 $'22\n3000\n0'
 check_cancel 4 $'22\n3000\n192.0.2.1\n0'
@@ -139,9 +148,9 @@ reject main update extra
 remote="$TEST_AREA/remote.sh"
 installed="$BIN_DIR/maicontrol"
 cp ./maicontrol.sh "$remote"
-run_action 12 <<< '' > "$OUT" 2>&1
+run_action 12 </dev/null > "$OUT" 2>&1
 grep -Fq "У вас последняя версия maicontrol v$VERSION." "$OUT"
-if grep -Fq '2 — да' "$OUT"; then exit 1; fi
+if grep -Fq '0 — отмена' "$OUT"; then exit 1; fi
 cmp "$installed" ./maicontrol.sh
 FAIL_COMMAND=$(grep '^curl ' "$CALLS") reject update_maicontrol cli
 grep -Fq 'Текущая версия сохранена' "$OUT"
@@ -157,18 +166,17 @@ pass 'Актуальная версия, ошибка загрузки, неве
 sed 's/^VERSION=.*/VERSION=1.9.0/' ./maicontrol.sh > "$installed"
 cp "$installed" "$TEST_AREA/old"
 sed 's/^VERSION=.*/VERSION=1.10.0/' ./maicontrol.sh > "$remote"
-check_cancel 12 $'\n0'
+check_cancel 12
 cmp "$installed" "$TEST_AREA/old"
-menu_loop <<< $'12\n\n1\n\n0' > "$OUT" 2>&1
+check_cancel 12 1
 grep -Fq 'Доступно обновление maicontrol v1.9.0 → v1.10.0.' "$OUT"
-grep -Fq 'Обновление пропущено.' "$OUT"
+[[ $(grep -Fc '0 — отмена' "$OUT") == 1 ]]
 cmp "$installed" "$TEST_AREA/old"
 (
     # Имитируем обновление из другой сессии, пока открыто подтверждение.
     # shellcheck disable=SC2329,SC2317 # Вызывается из update_maicontrol.
     confirm() {
         sed 's/^VERSION=.*/VERSION=2.0.0/' ./maicontrol.sh > "$BIN_DIR/maicontrol"
-        printf -v "$1" yes
     }
     reject run_action 12 <<< ''
     [[ $(script_version "$installed") == 2.0.0 ]]
@@ -199,7 +207,7 @@ main "$@"
 # maicontrol EOF
 UPDATE
 mkdir "$TEST_AREA/restart"
-(WORK="$TEST_AREA/restart" menu_loop <<< $'12\n\n2\n\n') > "$OUT" 2>&1
+(WORK="$TEST_AREA/restart" menu_loop <<< $'12\n2\n\n') > "$OUT" 2>&1
 grep -Fq 'Вернуться в меню — Enter...' "$OUT"
 grep -Fq 'Новое меню 1.11.0' "$OUT"
 [[ ! -e $TEST_AREA/restart ]]
@@ -207,8 +215,9 @@ cmp "$installed" "$remote"
 pass 'Установка из пункта 12 и открытие новой версии по Enter'
 
 echo 'keep' > "$BIN_DIR/keep"
-menu_loop <<< $'14\n\n\n14\n1\n\n0' > "$OUT" 2>&1
-[[ $(grep -Fc 'Удаление отменено.' "$OUT") == 2 ]]
+menu_loop <<< $'14\n\n14\n1\n0' > "$OUT" 2>&1
+[[ $(grep -Fc 'Удалить maicontrol и закрыть меню?' "$OUT") == 2 ]]
+if grep -Eq 'Вернуться в меню|Действие не завершено' "$OUT"; then exit 1; fi
 cmp "$installed" "$remote"
 mkdir -p "$TEST_AREA/blocked-delete/maicontrol"
 BIN_DIR="$TEST_AREA/blocked-delete" menu_loop <<< $'14\n2\n\n0' > "$OUT" 2>&1
@@ -223,7 +232,7 @@ if grep -Fq 'Вернуться в меню' "$OUT"; then exit 1; fi
 check_line "$BIN_DIR/keep" 'keep'
 pass 'Пункт 14, отмена через Enter и 1, ошибка удаления и выход после подтверждения'
 
-install_command ./maicontrol.sh maicontrol > "$OUT"
+install_command ./maicontrol.sh maicontrol > "$OUT" 2>&1
 reject main uninstall keep
 [[ -s $BIN_DIR/maicontrol ]]
 uninstall_command > "$OUT"
@@ -280,7 +289,8 @@ if grep -q '^apt-get ' "$CALLS"; then exit 1; fi
 pass 'Статус APT без установки пакетов, устаревшие и пустые списки, ошибки и число обновлений'
 
 touch -d '2 days ago' "$APT_STATE/periodic/update-success-stamp"
-run_action 2 <<< $'\n1' > "$OUT" 2>&1
+run_action 2 <<< '' > "$OUT" 2>&1
+[[ $(grep -Fc '0 — отмена' "$OUT") == 1 ]]
 check_line "$CALLS" 'apt-get -o APT::Update::Error-Mode=any update'
 check_line "$CALLS" 'apt-get dist-upgrade -y'
 check_line "$CALLS" 'apt-get autoremove -y'
@@ -290,22 +300,20 @@ check_line "$CALLS" 'apt-get autoremove -y'
     grep -Fq "${green}Система обновлена${reset}" "$OUT"
 )
 if grep -q reboot "$CALLS"; then exit 1; fi
-run_action 2 <<< $'\n2' > "$OUT" 2>&1
+run_action 2 <<< 2 > "$OUT" 2>&1
 check_line "$CALLS" 'systemctl reboot'
-FAIL_COMMAND='apt-get -o APT::Update::Error-Mode=any update' reject run_action 2 <<< ''
+FAIL_COMMAND='apt-get -o APT::Update::Error-Mode=any update' reject run_action 2 <<< 2
 COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
 grep -Fq 'Ошибка обновления APT' "$OUT"
 [[ $(grep -c 'dist-upgrade' "$CALLS") == 2 ]]
 [[ $(grep -c reboot "$CALLS") == 1 ]]
 pass 'Обновление, выбор перезагрузки и остановка при ошибке'
 
-check_cancel 2 $'\n0'
-check_line "$CALLS" 'apt-get autoremove -y'
+FAIL_COMMAND='apt-get dist-upgrade -y' reject run_action 2 <<< 2
+FAIL_COMMAND='apt-get autoremove -y' reject run_action 2 <<< 2
+run_action 2 <<< 1 > "$OUT" 2>&1
 if grep -q '^systemctl reboot' "$CALLS"; then exit 1; fi
-check_cancel 4 $'22\n3000\n192.0.2.1\n2\n0'
-check_line "$CALLS" 'ufw --force enable'
-if grep -q '^ufw status numbered' "$CALLS"; then exit 1; fi
-pass 'Выход после выполненного шага без перезагрузки и без просмотра правил'
+pass 'Без перезагрузки при ошибке установки, очистки или выборе первого режима'
 
 if [[ $OSTYPE == linux* && -x /usr/bin/apt ]]; then
     count=$(PATH=/usr/bin:/bin apt_update_count)
@@ -464,7 +472,8 @@ reject run_action 4 <<< $'\n3000\nany'
 if grep -q '^ufw ' "$CALLS"; then exit 1; fi
 pass 'Проверка IP панели и отмена при отсутствии корректного адреса'
 SSH_CONNECTION='192.0.2.1 40000 192.0.2.2 22' run_action 4 \
-    <<< $'\n-1\n443\n2222\n3000\n0.0.0.0/0\n192.0.2.45\n2\n2' > "$OUT" 2>&1
+    <<< $'\n-1\n443\n2222\n3000\n0.0.0.0/0\n192.0.2.45\n2' > "$OUT" 2>&1
+if grep -Fq 'Проверить правила?' "$OUT"; then exit 1; fi
 grep '^ufw ' "$CALLS" > "$WORK/actual"
 cat > "$WORK/expected" <<'RULES'
 ufw allow 2222/tcp
@@ -483,26 +492,32 @@ FAIL_COMMAND='ufw allow 2222/tcp' reject run_action 4 <<< $'\n3000\n192.0.2.45\n
 [[ $(grep -c 'ufw --force enable' "$CALLS") == 1 ]]
 pass 'Валидация портов, правила UFW, порядок включения и защита SSH'
 
-run_action 6 <<< $'1\n2' > "$OUT" 2>&1
+run_action 6 <<< 3 > "$OUT" 2>&1
+[[ $(grep -Fc '0 — отмена' "$OUT") == 1 ]]
 echo '0 3 * * 3 /usr/bin/backup' >> "$TEST_AREA/installed-cron"
 echo '0 4 * * * /sbin/reboot' >> "$TEST_AREA/installed-cron"
-run_action 6 <<< $'1\n2' > "$OUT" 2>&1
-run_action 6 <<< $'1\n2' > "$OUT" 2>&1
+run_action 6 <<< 3 > "$OUT" 2>&1
+run_action 6 <<< 3 > "$OUT" 2>&1
 [[ $(grep -c 'apt-get upgrade' "$TEST_AREA/installed-cron") == 1 ]]
 [[ $(grep -c '/sbin/reboot' "$TEST_AREA/installed-cron") == 1 ]]
 check_line "$TEST_AREA/installed-cron" '15 3 * * 2 /sbin/reboot'
-run_action 6 <<< $'1\n1' > "$OUT" 2>&1
+run_action 6 <<< 2 > "$OUT" 2>&1
+check_line "$OUT" '15 3 * * 2 /sbin/reboot'
+run_action 6 <<< 1 > "$OUT" 2>&1
 check_line "$TEST_AREA/installed-cron" '0 3 * * 3 /usr/bin/backup'
 if grep -q 'reboot' "$TEST_AREA/installed-cron"; then exit 1; fi
-FAIL_COMMAND='crontab -l' reject run_action 6 <<< $'1\n1'
+FAIL_COMMAND='crontab -l' reject run_action 6 <<< 1
 check_line "$TEST_AREA/installed-cron" '0 3 * * 3 /usr/bin/backup'
 pass 'Пустой crontab, повтор, отключение ребута, чужие задания и ошибка чтения'
 
-run_action 7 <<< '' > "$OUT" 2>&1
+run_action 7 </dev/null > "$OUT" 2>&1
+if grep -Fq '0 — отмена' "$OUT"; then exit 1; fi
 check_line "$CALLS" 'docker compose config -q'
 check_line "$CALLS" 'docker compose up -d'
 check_line "$CALLS" 'docker compose logs -f -t'
 pass 'Установка RemnaNode с существующим Docker'
+check_cancel 7
+[[ ! -s $CALLS ]]
 
 (
     # Имитируем чистую систему, сохраняя заглушки в PATH.
@@ -514,7 +529,11 @@ pass 'Установка RemnaNode с существующим Docker'
         esac
     }
     if has curl || has docker; then exit 1; fi
-    run_action 7 <<< $'\n2' > "$OUT" 2>&1
+    NODE_DIR="$TEST_AREA/new-node"
+    check_cancel 7
+    [[ ! -s $CALLS ]]
+    run_action 7 <<< 2 > "$OUT" 2>&1
+    [[ $(grep -Fc '0 — отмена' "$OUT") == 1 ]]
 )
 check_line "$CALLS" 'apt-get install -y curl'
 grep -Fq 'Команда curl не найдена.' "$OUT"
@@ -535,28 +554,35 @@ FAIL_COMMAND='docker compose pull' reject run_action 5 <<< 2
 check_line "$CALLS" 'docker compose up -d --pull never'
 pass 'Оба перезапуска, Ctrl+C и сбой pull'
 
-mkdir -p "$LOG_ROOT/remnanode"
+run_action 8 </dev/null > "$OUT" 2>&1
+if grep -Fq '0 — отмена' "$OUT"; then exit 1; fi
+[[ -d $LOG_ROOT/remnanode && -s $ROTATE_CONFIG ]]
+check_cancel 8
 echo demo > "$LOG_ROOT/remnanode/demo.log.gz"
 echo demo > "$LOG_ROOT/service.log"
 check_cancel 8 $'\n0'
 [[ -s $LOG_ROOT/remnanode/demo.log.gz && -s $LOG_ROOT/service.log ]]
-run_action 8 <<< $'\n1' > "$OUT" 2>&1
+check_cancel 8 $'\n1'
 check_line "$ROTATE_CONFIG" '    size 50M'
 check_line "$ROTATE_CONFIG" '    rotate 5'
 [[ -s $LOG_ROOT/remnanode/demo.log.gz ]]
 check_cancel 8 $'\n2\n0'
 [[ ! -e $LOG_ROOT/remnanode/demo.log.gz && -s $LOG_ROOT/service.log ]]
+echo demo > "$LOG_ROOT/remnanode/demo.log.gz"
 run_action 8 <<< $'\n2\n' > "$OUT" 2>&1
 [[ ! -e $LOG_ROOT/remnanode/demo.log.gz && -s $LOG_ROOT/service.log ]]
+echo demo > "$LOG_ROOT/remnanode/demo.log.gz"
 run_action 8 <<< $'\n2\nCLEAR /var/log' > "$OUT" 2>&1
 [[ -f $LOG_ROOT/service.log && ! -s $LOG_ROOT/service.log ]]
 pass 'Ротация и два подтверждения очистки на временных файлах'
 
-run_action 9 <<< '' > "$OUT" 2>&1
+run_action 9 </dev/null > "$OUT" 2>&1
 check_line "$OUT" 'Установлено! Запуск: multitest'
 [[ -s $BIN_DIR/multitest ]]
 cp "$BIN_DIR/multitest" "$WORK/saved"
-FAIL_COMMAND=$(grep '^curl ' "$CALLS") reject run_action 9 <<< ''
+check_cancel 9
+[[ $(grep -c '^curl ' "$CALLS") == 1 ]]
+FAIL_COMMAND=$(grep '^curl ' "$CALLS") reject run_action 9 <<< 2
 cmp "$BIN_DIR/multitest" "$WORK/saved"
 run_action 10 <<< 2 > "$OUT" 2>&1
 check_line "$CALLS" 'mock installer'
@@ -610,7 +636,7 @@ SSH_CONNECTION='2001:db8::1 5555 2001:db8::2 22' reject run_action 13 <<< 2
 grep -Fq 'Подключитесь по IPv4' "$OUT"
 SSH_CLIENT='2001:db8::1 5555 22' reject run_action 13 <<< 2
 check_cancel 13
-run_action 13 <<< '' > "$OUT" 2>&1
+check_cancel 13 ''
 [[ ! -e $IPV6_RULES && ! -e $IPV6_UNIT ]]
 if grep -Eq '^(sysctl |systemctl enable )' "$CALLS"; then exit 1; fi
 pass 'Статус IPv6 по интерфейсам, защита SSH по IPv6 и отмена'
@@ -647,7 +673,7 @@ ipv6_menu_item > "$OUT"
 grep -Fq 'IPv6 выключен' "$OUT"
 pass 'Отключение IPv6 по IPv4, автозагрузка, повторный запуск и применение сохранённых параметров'
 
-menu_loop <<< $'1\n\n\n2\n\n1\n\n42\n\n0' > "$OUT" 2>&1
+menu_loop <<< $'1\n\n\n2\n\n\n42\n\n0' > "$OUT" 2>&1
 [[ $(grep -Fc 'Вернуться в меню — Enter...' "$OUT") == 3 ]]
 [[ $(grep -Fc 'Выберите пункт [0–14]' "$OUT") == 4 ]]
 grep -Fq '1  /  Сменить пароль root' "$OUT"

@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.5.1
+VERSION=1.5.2
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -70,15 +70,15 @@ return_prompt() {
     IFS= read -r reply
 }
 
-# Записываем yes/no в указанную переменную. Отмена прерывает весь пункт, в том числе настройку cron.
+# Отказ сразу возвращает в меню без дополнительного Enter.
 confirm() {
     local reply
-    printf '  %s\n' "$2" >&2
+    printf '  %s\n' "$1" >&2
     while :; do
         ask_action reply "${red}1 — нет${reset}  ${green}2 — да${reset}" || return $?
         case "$reply" in
-            2) printf -v "$1" yes; return 0 ;;
-            1|'') printf -v "$1" no; return 0 ;;
+            2) return 0 ;;
+            1|'') return "$CANCELLED" ;;
             *) warn 'Введите 1, 2 или 0.' ;;
         esac
     done
@@ -125,7 +125,11 @@ replace_command() {
 }
 
 install_command() {
-    replace_command "$1" "$2" || return 1
+    step "Проверяю файл и устанавливаю $2..."
+    if ! replace_command "$1" "$2"; then
+        fail "Не удалось установить $2. Проверьте скачанный файл и права на запись в $BIN_DIR."
+        return 1
+    fi
     ok "Установлено! Запуск: $2"
 }
 
@@ -139,7 +143,7 @@ script_version() {
 
 update_maicontrol() {
     local mode=$1 target="$BIN_DIR/maicontrol" candidate="$WORK/maicontrol.sh"
-    local installed='' current latest newest answer
+    local installed='' current latest newest
     if [[ -e $target ]] && ! installed=$(script_version "$target"); then
         fail 'Не удалось определить установленную версию. Повторите установку по инструкции в README.'
         return 1
@@ -147,8 +151,7 @@ update_maicontrol() {
     current=${installed:-$VERSION}
     step "Проверяю обновления maicontrol на GitHub. Текущая версия — v$current."
     if [[ $mode == menu ]] && ! has curl; then
-        confirm answer 'Для проверки нужен curl. Установить пакет?' || return $?
-        [[ $answer == yes ]] || return 0
+        confirm 'Для проверки нужен curl. Установить пакет?' || return $?
     fi
     if ! download_script "$MAICONTROL_URL" "$candidate"; then
         fail 'Не удалось скачать или проверить maicontrol. Текущая версия сохранена.'
@@ -171,11 +174,7 @@ update_maicontrol() {
     fi
     ok "Доступно обновление maicontrol v$current → v$latest."
     if [[ $mode == menu ]]; then
-        confirm answer "Установить maicontrol v$latest?" || return $?
-        if [[ $answer != yes ]]; then
-            step 'Обновление пропущено.'
-            return 0
-        fi
+        confirm "Установить maicontrol v$latest?" || return $?
     fi
     # Пока пользователь выбирал ответ, команду могли обновить или удалить в другой сессии.
     if [[ -e $target ]]; then
@@ -207,14 +206,9 @@ uninstall_command() {
 }
 
 uninstall_from_menu() {
-    local answer
     warn "Будет удалён только $BIN_DIR/maicontrol."
     step 'Настройки сервера, нода и резервные копии останутся на месте.'
-    confirm answer 'Удалить maicontrol и закрыть меню?' || return $?
-    if [[ $answer != yes ]]; then
-        step 'Удаление отменено.'
-        return 0
-    fi
+    confirm 'Удалить maicontrol и закрыть меню?' || return $?
     uninstall_command || return 1
     menu_next='exit'
 }
@@ -236,7 +230,16 @@ PASSWORD
 
 apt_refresh_time=0
 update_system() {
-    local answer
+    local mode
+    menu_item 1 'Обновить без перезагрузки'
+    menu_item 2 'Обновить и сразу перезагрузить сервер'
+    while :; do
+        ask_action mode 'Выберите режим (Enter — 1)' || return $?
+        case "$mode" in
+            1|2|'') break ;;
+            *) warn 'Введите 1, 2 или 0.' ;;
+        esac
+    done
     step 'Обновляю списки пакетов...'
     if ! apt-get -o APT::Update::Error-Mode=any update; then
         apt_refresh_time=-1
@@ -249,8 +252,7 @@ update_system() {
     step 'Удаляю ненужные зависимости...'
     apt-get autoremove -y || return 1
     ok 'Обновление системы завершено.'
-    confirm answer 'Перезагрузить сервер после обновления?' || return $?
-    if [[ $answer == yes ]]; then
+    if [[ $mode == 2 ]]; then
         step 'Перезагружаю сервер...'
         systemctl reboot
     fi
@@ -442,7 +444,7 @@ edit_ssh() {
 }
 
 configure_ufw() {
-    local detected='' current='' ssh_port node_port port panel_ip answer
+    local detected='' current='' ssh_port node_port port panel_ip
     local -a allowed
     step 'Определяю порт SSH для настройки UFW...'
     if has sshd; then detected=$(ssh_ports "$SSH_CONFIG" 2>/dev/null) || detected=''; fi
@@ -471,8 +473,7 @@ configure_ufw() {
         "${allowed[*]}" "$node_port" "$panel_ip"
     printf 'Исходящие TCP: запрет 25, 465, 587. Существующие правила сохраняются.\n'
     warn 'Проверьте SSH-порт. Пробросы портов Docker могут обходить UFW.'
-    confirm answer 'Применить правила и включить UFW?' || return $?
-    [[ $answer == yes ]] || return 0
+    confirm 'Применить правила и включить UFW?' || return $?
     ensure_command ufw || return 1
     step 'Открываю доступ по SSH и добавляю правила UFW...'
     for port in "${allowed[@]}"; do ufw allow "$port/tcp" || return 1; done
@@ -485,8 +486,7 @@ configure_ufw() {
     step 'Включаю UFW...'
     ufw --force enable || return 1
     ok 'Правила добавлены, UFW включён.'
-    confirm answer 'Проверить правила?' || return $?
-    if [[ $answer == yes ]]; then ufw status numbered; fi
+    ufw status numbered || warn 'Не удалось вывести список правил. Проверьте его командой ufw status numbered.'
 }
 
 follow_logs() {
@@ -563,19 +563,20 @@ write_cron() {
 }
 
 configure_cron() {
-    local choice reboot
-    menu_item 1 'Настроить обновления по средам в 03:00'
+    local choice reboot=no
+    step 'Обновления по средам в 03:00 по времени сервера.'
+    warn 'При настройке удалю прежнюю ежедневную перезагрузку в 04:00.'
+    menu_item 1 'Только обновления, убрать еженедельную перезагрузку'
     menu_item 2 'Показать crontab root'
+    menu_item 3 'Обновления и перезагрузка по вторникам в 03:15'
     ask_action choice 'Выберите действие' || return $?
     case "$choice" in
         '') return "$CANCELLED" ;;
         2) step 'Читаю расписание root...'; crontab -l; return $? ;;
         1) ;;
+        3) reboot=yes ;;
         *) fail 'Неизвестное действие.'; return 1 ;;
     esac
-    warn 'Время сервера. Прежний ежедневный /sbin/reboot в 04:00 будет удалён.'
-    warn 'Ответ «нет» уберёт задание еженедельной перезагрузки.'
-    confirm reboot 'Перезагружать сервер по вторникам в 03:15?' || return $?
     step 'Проверяю и при необходимости устанавливаю sudo и cron...'
     apt-get update -qq && apt-get install -y sudo cron || return 1
     step 'Включаю cron и обновляю расписание...'
@@ -583,13 +584,13 @@ configure_cron() {
 }
 
 install_node() (
-    local answer
-    step 'Начинаю установку RemnaNode. Проверяю зависимости...'
-    ensure_command curl && ensure_command nano || return 1
+    step 'Проверяю зависимости RemnaNode...'
+    if [[ -f $NODE_DIR/docker-compose.yml ]]; then
+        start_action 'открыть существующий файл ноды и применить его' || return $?
+    fi
     if ! has docker; then
         warn 'Docker не найден.'
-        confirm answer "Загрузить и запустить установщик Docker с $DOCKER_URL?" || return $?
-        [[ $answer == yes ]] || return 0
+        confirm "Загрузить и запустить установщик Docker с $DOCKER_URL?" || return $?
         step 'Начинаю установку Docker...'
         download_script "$DOCKER_URL" "$WORK/get-docker.sh" &&
             sh "$WORK/get-docker.sh" || return 1
@@ -600,6 +601,7 @@ install_node() (
     else
         ok 'Docker и Compose уже установлены.'
     fi
+    ensure_command nano || return 1
     if ! docker info >/dev/null 2>&1; then
         step 'Запускаю службу Docker...'
         systemctl start docker || return 1
@@ -635,9 +637,9 @@ ROTATION
 }
 
 clean_logs() {
-    local reply answer
-    confirm answer 'УДАЛИТЬ ЛОГИ В АРХИВЕ? Будут удалены *.gz из /var/log/remnanode.' || return $?
-    [[ $answer == yes ]] || return 0
+    local reply
+    compgen -G "$LOG_ROOT/remnanode/*.gz" >/dev/null || return 0
+    confirm 'УДАЛИТЬ ЛОГИ В АРХИВЕ? Будут удалены *.gz из /var/log/remnanode.' || return $?
     logrotate -vf "$ROTATE_CONFIG" &&
         find "$LOG_ROOT/remnanode" -maxdepth 1 -type f -name '*.gz' -delete || return 1
     ok 'Архивы RemnaNode удалены.'
@@ -653,6 +655,10 @@ clean_logs() {
 }
 
 configure_logrotate() {
+    if [[ -f $ROTATE_CONFIG ]] || compgen -G "$LOG_ROOT/remnanode/*.log" >/dev/null ||
+       compgen -G "$LOG_ROOT/remnanode/*.gz" >/dev/null; then
+        start_action 'настроить logrotate и выполнить ротацию журналов' || return $?
+    fi
     step 'Готовлю каталог логов и проверяю logrotate...'
     mkdir -p "$LOG_ROOT/remnanode" && ensure_command logrotate || return 1
     step 'Проверяю правила ротации RemnaNode...'
@@ -669,6 +675,9 @@ configure_logrotate() {
 }
 
 install_multitest() {
+    if [[ -e $BIN_DIR/multitest || -L $BIN_DIR/multitest ]]; then
+        confirm 'Заменить установленный multitest?' || return $?
+    fi
     step 'Начинаю установку multitest...'
     printf '  %s%s%s\n' "$dim" "$MULTITEST_URL" "$reset"
     download_script "$MULTITEST_URL" "$WORK/multitest" &&
@@ -676,15 +685,13 @@ install_multitest() {
 }
 
 install_tblocker() (
-    local answer
     step 'Проверяю журнал доступа для tblocker...'
     printf '  Установщик tblocker: %s%s%s\n' "$accent" "$TBLOCKER_URL" "$reset"
     printf 'Путь к журналу: /var/log/remnanode/access.log\nФайрвол: 1 — iptables.\n'
     if [[ ! -f $LOG_ROOT/remnanode/access.log ]]; then
         warn 'Файл access.log пока не найден. Проверьте журнал Xray и том Docker.'
     fi
-    confirm answer 'Запустить сторонний установщик от root?' || return $?
-    [[ $answer == yes ]] || return 0
+    confirm 'Запустить сторонний установщик от root?' || return $?
     step 'Начинаю установку tblocker...'
     cd "$WORK" && download_script "$TBLOCKER_URL" "$WORK/tblocker.sh" || return 1
     bash "$WORK/tblocker.sh" || return 1
@@ -728,7 +735,7 @@ build_icmp_rules() {
 }
 
 disable_icmp() {
-    local original staged="$WORK/before.rules" answer
+    local original staged="$WORK/before.rules"
     step 'Проверяю состояние UFW и правила ICMP...'
     if ! has ufw || [[ $(ufw_state) != active || ! -f $UFW_RULES ]]; then
         fail 'Сначала настройте и включите UFW в пункте 4.'
@@ -744,8 +751,7 @@ disable_icmp() {
     fi
     warn 'В блоках ICMP для INPUT и FORWARD (IPv4) ACCEPT сменится на DROP.'
     warn 'Это затронет ping и служебные сообщения, в том числе определение MTU.'
-    confirm answer 'Изменить before.rules и перезагрузить правила UFW?' || return $?
-    [[ $answer == yes ]] || return 0
+    confirm 'Изменить before.rules и перезагрузить правила UFW?' || return $?
     step 'Проверяю и применяю правила IPv4...'
     if has iptables-restore; then iptables-restore --test --noflush < "$staged" || return 1; fi
     original=$(backup_file "$UFW_RULES") || return 1
@@ -806,7 +812,7 @@ UNIT
 }
 
 disable_ipv6() (
-    local state file value expected unit=${IPV6_UNIT##*/} enabled=no answer
+    local state file value expected unit=${IPV6_UNIT##*/} enabled=no
     local added_rules=no added_unit=no enabling=no applying=no
     local -a paths=() values=()
     step 'Проверяю состояние IPv6 на сетевых интерфейсах...'
@@ -835,8 +841,7 @@ disable_ipv6() (
     fi
     warn 'Отключение удалит IPv6-адреса и маршруты на всех интерфейсах, включая lo.'
     warn 'Продолжайте только через IPv4 или консоль. Проверьте доступность DNS и ноды по IPv4.'
-    confirm answer 'Отключить IPv6 сейчас и после перезагрузки?' || return $?
-    [[ $answer == yes ]] || return 0
+    confirm 'Отключить IPv6 сейчас и после перезагрузки?' || return $?
     ensure_command sysctl procps || return 1
     # Сохраняем флаги для отката. Сначала all, затем индивидуальные настройки.
     paths=("$IPV6_CONF/all/disable_ipv6")
@@ -1097,17 +1102,17 @@ run_action() {
     fi
     case "$1" in
         1) start_action 'сменить пароль root' && change_password ;;
-        2) start_action 'обновить систему' && update_system ;;
+        2) update_system ;;
         3) edit_ssh ;;
         4) configure_ufw ;;
         5) restart_node ;;
         6) configure_cron ;;
-        7) start_action 'установить RemnaNode' && install_node ;;
-        8) start_action 'настроить ротацию логов' && configure_logrotate ;;
-        9) start_action 'установить multitest' && install_multitest ;;
+        7) install_node ;;
+        8) configure_logrotate ;;
+        9) install_multitest ;;
         10) install_tblocker ;;
         11) disable_icmp ;;
-        12) start_action 'проверить обновления' && update_maicontrol menu ;;
+        12) update_maicontrol menu ;;
         13) disable_ipv6 ;;
         "$uninstall_item") uninstall_from_menu ;;
         *) fail "Выберите пункт от 0 до $uninstall_item." ;;
