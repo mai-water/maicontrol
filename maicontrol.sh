@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.6.1
+VERSION=1.7.0
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -12,6 +12,7 @@ STATE_DIR=/var/lib/maicontrol
 APT_STATE=/var/lib/apt
 SSH_CONFIG=/etc/ssh/sshd_config
 UFW_RULES=/etc/ufw/before.rules
+BBR_RULES=/etc/sysctl.d/99-zz-maicontrol-bbr-cake.conf
 IPV6_CONF=/proc/sys/net/ipv6/conf
 IPV6_RULES=/etc/sysctl.d/99-zz-maicontrol-ipv6.conf
 IPV6_UNIT=/etc/systemd/system/maicontrol-ipv6.service
@@ -151,6 +152,7 @@ script_version() {
     printf '%s\n' "$version"
 }
 
+last_update_check=''
 update_maicontrol() {
     local mode=$1 target="$BIN_DIR/maicontrol" candidate="$WORK/maicontrol.sh"
     local installed='' current latest newest
@@ -163,6 +165,7 @@ update_maicontrol() {
     if [[ $mode == menu ]] && ! has curl; then
         confirm 'Для проверки нужен curl. Установить пакет?' || return $?
     fi
+    last_update_check=error
     if ! download_script "$MAICONTROL_URL" "$candidate"; then
         fail 'Не удалось скачать или проверить maicontrol. Текущая версия сохранена.'
         return 1
@@ -174,14 +177,17 @@ update_maicontrol() {
         return 1
     fi
     if [[ $current == "$latest" ]]; then
+        last_update_check=current
         ok "У вас последняя версия maicontrol v$current."
         return 0
     fi
     newest=$(printf '%s\n' "$current" "$latest" | LC_ALL=C sort -V | tail -n 1) || return 1
     if [[ $newest != "$latest" ]]; then
+        last_update_check=newer
         warn "На GitHub версия v$latest. Оставляю более новую локальную версию v$current."
         return 0
     fi
+    last_update_check=$latest
     ok "Доступно обновление maicontrol v$current → v$latest."
     if [[ $mode == menu ]]; then
         confirm "Установить maicontrol v$latest?" || return $?
@@ -650,7 +656,7 @@ restart_node() (
     esac
     step 'Проверяю Docker и конфигурацию ноды...'
     cd "$NODE_DIR" || return 1
-    if [[ ! -f docker-compose.yml && ! -f docker-compose.yaml && ! -f compose.yml && ! -f compose.yaml ]]; then
+    if ! node_configured; then
         fail "Не найден файл Compose в $NODE_DIR."
         return 1
     fi
@@ -669,19 +675,38 @@ restart_node() (
     if [[ $choice == 2 ]]; then follow_logs; fi
 )
 
+read_root_cron() {
+    if ! LC_ALL=C crontab -l > "$WORK/crontab" 2> "$WORK/cron-error"; then
+        if ! grep -Fxq 'no crontab for root' "$WORK/cron-error"; then
+            cat "$WORK/cron-error" >&2
+            fail 'Не удалось прочитать расписание root.'
+            return 1
+        fi
+        : > "$WORK/crontab" || return 1
+    fi
+}
+
+show_cron_tasks() {
+    if ! has crontab; then
+        warn 'Команда crontab не найдена. Для установки cron выберите режим 1 или 3.'
+        return 0
+    fi
+    read_root_cron || return 1
+    step 'Задачи cron пользователя root по времени сервера'
+    awk '
+        !NF || /^[[:space:]]*#/ || /^[[:space:]]*[[:alpha:]_][[:alnum:]_]*[[:space:]]*=/ {next}
+        {print; found=1}
+        END {if (!found) print "  У root пока нет задач в cron."}
+    ' "$WORK/crontab"
+}
+
 # Удаляем только точные совпадения. Чужие задания в те же часы сохраняются.
 write_cron() {
     local update='0 3 * * 3 /usr/bin/apt-get update -qq && /usr/bin/apt-get upgrade -y'
     local reboot='15 3 * * 2 /sbin/reboot'
     local legacy='0 4 * * * /sbin/reboot'
     local existing="$WORK/crontab" pending="$WORK/new-crontab"
-    if ! LC_ALL=C crontab -l > "$existing" 2> "$WORK/cron-error"; then
-        if ! grep -Fxq 'no crontab for root' "$WORK/cron-error"; then
-            cat "$WORK/cron-error" >&2
-            return 1
-        fi
-        : > "$existing"
-    fi
+    read_root_cron || return 1
     awk -v u="$update" -v r="$reboot" -v l="$legacy" \
         '$0 != u && $0 != r && $0 != l' "$existing" > "$pending" || return 1
     printf '%s\n' "$update" >> "$pending" || return 1
@@ -690,22 +715,21 @@ write_cron() {
         if [[ -s $existing ]]; then backup_file "$existing" >/dev/null || return 1; fi
         crontab - < "$pending" || return 1
     fi
-    ok 'Расписание root:'
-    crontab -l
+    show_cron_tasks
 }
 
 configure_cron() {
     local choice reboot=no
-    step 'Обновления по средам в 03:00 по времени сервера.'
-    warn 'При настройке удалю прежнюю ежедневную перезагрузку в 04:00.'
+    step 'Варианты 1 и 3 — обновления по средам в 03:00 по времени сервера.'
+    warn 'Оба варианта уберут прежнюю ежедневную перезагрузку в 04:00.'
     menu_item 1 'Только обновления, убрать еженедельную перезагрузку'
-    menu_item 2 'Показать crontab root'
+    menu_item 2 'Посмотреть задачи в cron' 'root · только просмотр'
     menu_item 3 'Обновления и перезагрузка по вторникам в 03:15'
     field_hint
     ask_field choice 'Выберите действие' || return $?
     case "$choice" in
         '') return "$CANCELLED" ;;
-        2) step 'Читаю расписание root...'; crontab -l; return $? ;;
+        2) show_cron_tasks; return $? ;;
         1) ;;
         3) reboot=yes ;;
         *) fail 'Неизвестное действие.'; return 1 ;;
@@ -758,8 +782,8 @@ install_node() (
 )
 
 create_rotation() {
+    printf '%s/remnanode/*.log {\n' "$LOG_ROOT"
     cat <<'ROTATION'
-/var/log/remnanode/*.log {
     size 50M
     rotate 5
     compress
@@ -770,43 +794,108 @@ create_rotation() {
 ROTATION
 }
 
-clean_logs() {
-    local reply
-    compgen -G "$LOG_ROOT/remnanode/*.gz" >/dev/null || return 0
-    confirm 'УДАЛИТЬ ЛОГИ В АРХИВЕ? Будут удалены *.gz из /var/log/remnanode.' || return $?
-    logrotate -vf "$ROTATE_CONFIG" &&
-        find "$LOG_ROOT/remnanode" -maxdepth 1 -type f -name '*.gz' -delete || return 1
-    ok 'Архивы RemnaNode удалены.'
-    warn 'Отдельное действие: обнуление ВСЕХ обычных файлов в /var/log.'
-    warn 'Это необратимо. Будут потеряны системные журналы, включая историю входов.'
-    warn 'Могут повредиться бинарные журналы и архивы других служб.'
-    field_hint 'Enter — пропустить'
-    ask_field reply 'Для обнуления введите CLEAR /var/log' || return $?
-    if [[ $reply == 'CLEAR /var/log' ]]; then
-        # Не переходим на другие ФС, не обрабатываем ссылки или файлы с несколькими именами.
-        find "$LOG_ROOT" -xdev -type f -links 1 -exec truncate -c -s 0 -- {} + || return 1
-        ok 'Файлы журналов обнулены.'
-    fi
-}
-
-configure_logrotate() {
-    if [[ -f $ROTATE_CONFIG ]] || compgen -G "$LOG_ROOT/remnanode/*.log" >/dev/null ||
-       compgen -G "$LOG_ROOT/remnanode/*.gz" >/dev/null; then
-        start_action 'настроить logrotate и выполнить ротацию журналов' || return $?
+setup_logrotate() {
+    if [[ -L $ROTATE_CONFIG || ( -e $ROTATE_CONFIG && ! -f $ROTATE_CONFIG ) ]]; then
+        fail "Проверьте путь $ROTATE_CONFIG. Изменений нет."
+        return 1
     fi
     step 'Готовлю каталог логов и проверяю logrotate...'
     mkdir -p "$LOG_ROOT/remnanode" && ensure_command logrotate || return 1
     step 'Проверяю правила ротации RemnaNode...'
     create_rotation > "$WORK/remnanode" || return 1
-    logrotate -d "$WORK/remnanode" || return 1
+    if ! logrotate -d "$WORK/remnanode" > "$WORK/rotation-check" 2>&1; then
+        cat "$WORK/rotation-check" >&2
+        return 1
+    fi
     if [[ -f $ROTATE_CONFIG ]] && ! cmp -s "$WORK/remnanode" "$ROTATE_CONFIG"; then
+        confirm 'Заменить существующие правила RemnaNode? Сохраню резервную копию.' || return $?
         backup_file "$ROTATE_CONFIG" >/dev/null || return 1
     fi
-    step 'Сохраняю конфигурацию и запускаю ротацию...'
-    install -m 0644 "$WORK/remnanode" "$ROTATE_CONFIG" &&
-        logrotate -vf "$ROTATE_CONFIG" || return 1
+    install -m 0644 "$WORK/remnanode" "$ROTATE_CONFIG" || return 1
     ok 'Logrotate настроен. Порог — 50 МБ, хранится до 5 архивов.'
-    clean_logs
+}
+
+clean_node_logs() {
+    local dir="$LOG_ROOT/remnanode" found
+    local -a archives=( -regex '.*\.log(\.[0-9]+|-[0-9]+)?\.gz' )
+    if [[ ! -d $dir ]]; then ok 'Логов RemnaNode пока нет.'; return 0; fi
+    found=$(find "$dir" -regextype posix-extended -maxdepth 1 -type f -links 1 \
+        \( \( -name '*.log' -size +0c \) -o "${archives[@]}" \) -print -quit) || return 1
+    if [[ -z $found ]]; then ok 'Логов RemnaNode для очистки нет.'; return 0; fi
+    if ! has logrotate; then
+        fail 'Сначала установите logrotate в пункте 8 → 1.'
+        return 1
+    fi
+    warn 'В /var/log/remnanode будут очищены *.log и удалены их архивы .gz.'
+    confirm 'Очистить логи RemnaNode без возможности восстановления?' || return $?
+    # Используем только правила ноды. В установленном файле могут быть другие пути.
+    create_rotation > "$WORK/remnanode" || return 1
+    step 'Запускаю ротацию RemnaNode...'
+    logrotate -f "$WORK/remnanode" || return 1
+    find "$dir" -regextype posix-extended -maxdepth 1 -type f -links 1 "${archives[@]}" -delete || return 1
+    ok 'Логи RemnaNode очищены.'
+}
+
+clean_system_logs() {
+    local reply file
+    local -a logs
+    if [[ ! -d $LOG_ROOT ]]; then ok 'В /var/log нет логов для очистки.'; return 0; fi
+    # Каталог ноды обрабатывает только пункт 2. Пропускаем архивы и бинарные журналы.
+    find "$LOG_ROOT" -xdev -path "$LOG_ROOT/remnanode" -prune -o \
+        -type f -links 1 -size +0c \( -name '*.log' -o -name syslog -o -name messages \) \
+        -print0 > "$WORK/log-list" || return 1
+    mapfile -d '' -t logs < "$WORK/log-list" || return 1
+    if (( ${#logs[@]} == 0 )); then ok 'В /var/log нет логов для очистки.'; return 0; fi
+    warn "В /var/log будут обнулены файлы (${#logs[@]}). Это необратимо."
+    printf '    %q\n' "${logs[@]}"
+    step 'Для подтверждения напишите только слово CLEAR заглавными буквами и нажмите Enter.'
+    field_hint 'Enter — оставить логи'
+    while :; do
+        ask_field reply "Введите ${bold}${accent}CLEAR${reset}" || return $?
+        case "$reply" in
+            CLEAR) break ;;
+            '') return "$CANCELLED" ;;
+            *) warn 'Ничего не очищено. Введите CLEAR без пути или нажмите Enter для отмены.' ;;
+        esac
+    done
+    for file in "${logs[@]}"; do
+        # После подтверждения ещё раз проверяем тип файла и количество ссылок.
+        if ! find "$file" -maxdepth 0 -type f -links 1 -exec truncate -c -s 0 -- {} +; then
+            fail 'Очистка прервана. Часть файлов могла быть обнулена.'
+            return 1
+        fi
+    done
+    ok 'Выбранные логи в /var/log очищены.'
+}
+
+configure_logrotate() {
+    local choice configured=no
+    while :; do
+        if [[ $configured == yes ]]; then
+            step 'Логи сохранены. Что сделать дальше?'
+            menu_item 1 'Оставить логи без изменений'
+        else
+            menu_item 1 'Настроить logrotate' 'без очистки логов'
+        fi
+        menu_item 2 'Очистить логи RemnaNode' 'logrotate · логи и архивы'
+        menu_item 3 'Очистить логи в /var/log' 'кроме RemnaNode'
+        field_hint 'Enter — вернуться в меню'
+        ask_field choice 'Выберите действие' || return $?
+        case "$choice" in
+            '') return "$CANCELLED" ;;
+            1|2)
+                if [[ $choice == 1 && $configured == yes ]]; then return "$CANCELLED"; fi
+                if [[ -L $LOG_ROOT/remnanode ]]; then
+                    fail 'Каталог логов RemnaNode является ссылкой. Проверьте путь.'
+                    return 1
+                fi
+                if [[ $choice == 2 ]]; then clean_node_logs; return $?; fi
+                setup_logrotate || return $?
+                configured=yes ;;
+            3) clean_system_logs; return $? ;;
+            *) warn 'Введите 1, 2 или 3.' ;;
+        esac
+    done
 }
 
 install_multitest() {
@@ -837,18 +926,19 @@ install_tblocker() (
 # Изменяем только стандартные секции IPv4. У неизвестного формата нет безопасного
 # автоматического преобразования: в этом случае оставляем файл нетронутым.
 build_icmp_rules() {
-    awk '
+    awk -v report="${2:-no}" '
         function finish() {
             if (section == "input" && input_count && !source_quench)
-                print "-A ufw-before-input -p icmp --icmp-type source-quench -j DROP"
+                if (!report_only) print "-A ufw-before-input -p icmp --icmp-type source-quench -j DROP"
             section = ""
         }
+        BEGIN {report_only = (report == "status")}
         /^# ok icmp codes? for INPUT[[:space:]]*$/ {
-            finish(); section = "input"; input_sections++; print; next
+            finish(); section = "input"; input_sections++; if (!report_only) print; next
         }
         /^# ok icmp codes? for FORWARD[[:space:]]*$/ {
-            if (section == "input") { finish(); print "" }
-            section = "forward"; forward_sections++; print; next
+            if (section == "input") { finish(); if (!report_only) print "" }
+            section = "forward"; forward_sections++; if (!report_only) print; next
         }
         section && $1 == "-A" && $2 == "ufw-before-" section &&
             $3 == "-p" && $4 == "icmp" && $5 == "--icmp-type" &&
@@ -857,14 +947,20 @@ build_icmp_rules() {
                     input_count++
                     if ($6 == "source-quench") source_quench++
                 } else forward_count++
+                if (report_only) {actions[$8]++; next}
                 $8 = "DROP"
                 print; next
         }
-        { finish(); print }
+        { finish(); if (!report_only) print }
         END {
             finish()
             if (input_sections != 1 || forward_sections != 1 || !input_count || !forward_count)
                 exit 1
+            if (report_only) {
+                if (!actions["DROP"]) print "accept"
+                else if (!actions["ACCEPT"]) print "drop"
+                else print "mixed"
+            }
         }
     ' "$1"
 }
@@ -900,6 +996,86 @@ disable_icmp() {
         return 1
     fi
 }
+
+bbr_defaults() {
+    local values
+    values=$(sysctl -n net.ipv4.tcp_congestion_control net.core.default_qdisc 2>/dev/null) || return 1
+    [[ $values =~ ^[[:alnum:]_-]+$'\n'[[:alnum:]_-]+$ ]] || return 1
+    printf '%s\n' "${values/$'\n'/ }"
+}
+
+enable_bbr_cake() (
+    local old cc queue saved='' staged='' changed_cc=no changed_queue=no
+    if ! old=$(bbr_defaults); then
+        fail 'Нет доступа к параметрам TCP или очереди ядра. Изменений нет.'
+        return 1
+    fi
+    read -r cc queue <<< "$old"
+    step "Сейчас по умолчанию TCP — $cc, очередь — $queue."
+    saved="# maicontrol BBR + CAKE (previous: $cc $queue)"
+    if [[ -L $BBR_RULES || ( -e $BBR_RULES && ! -f $BBR_RULES ) ]]; then
+        fail "Проверьте путь $BBR_RULES. Изменений нет."
+        return 1
+    fi
+    if [[ -f $BBR_RULES ]]; then
+        IFS= read -r saved < "$BBR_RULES" || return 1
+        if [[ $saved != '# maicontrol BBR + CAKE (previous: '*')' ]]; then
+            fail "Файл $BBR_RULES уже занят. Изменений нет."
+            return 1
+        fi
+    fi
+    printf '%s\n' "$saved" 'net.core.default_qdisc=cake' 'net.ipv4.tcp_congestion_control=bbr' \
+        > "$WORK/bbr.conf" || return 1
+    if [[ -f $BBR_RULES ]]; then
+        if ! cmp -s "$WORK/bbr.conf" "$BBR_RULES"; then
+            fail "В $BBR_RULES есть другие настройки. Изменений нет."
+            return 1
+        fi
+        if [[ $old == 'bbr cake' ]]; then
+            ok 'BBR и CAKE уже включены, параметры сохранены.'
+            return 0
+        fi
+    fi
+    step 'Изменятся настройки по умолчанию. Активные интерфейсы не перезапускаются.'
+    confirm 'Включить BBR + CAKE и сохранить настройки для следующих загрузок?' || return $?
+    # Модули могут быть встроены в ядро. Проверяем результат через sysctl.
+    if has modprobe; then
+        if [[ $cc != bbr ]]; then modprobe tcp_bbr 2>/dev/null || :; fi
+        if [[ $queue != cake ]]; then modprobe sch_cake 2>/dev/null || :; fi
+    fi
+    # shellcheck disable=SC2329,SC2317 # Обработчик незавершённых изменений.
+    rollback_bbr() {
+        warn 'Не удалось включить BBR + CAKE. Возвращаю прежние параметры.'
+        if [[ -n $staged ]]; then rm -f -- "$staged"; fi
+        if [[ $changed_cc == yes ]]; then
+            sysctl -q -w "net.ipv4.tcp_congestion_control=$cc" || warn "Проверьте TCP, раньше был $cc."
+        fi
+        if [[ $changed_queue == yes ]]; then
+            sysctl -q -w "net.core.default_qdisc=$queue" || warn "Проверьте очередь, раньше была $queue."
+        fi
+        [[ $(bbr_defaults) == "$old" ]] || warn 'Не удалось подтвердить откат. Проверьте sysctl.'
+    }
+    trap rollback_bbr EXIT
+    step 'Применяю параметры и проверяю поддержку ядром...'
+    if [[ $queue != cake ]]; then
+        sysctl -q -w net.core.default_qdisc=cake || return 1
+        changed_queue=yes
+    fi
+    if [[ $cc != bbr ]]; then
+        sysctl -q -w net.ipv4.tcp_congestion_control=bbr || return 1
+        changed_cc=yes
+    fi
+    [[ $(bbr_defaults) == 'bbr cake' ]] || return 1
+    if [[ ! -e $BBR_RULES ]]; then
+        mkdir -p -- "${BBR_RULES%/*}" || return 1
+        staged=$(mktemp "${BBR_RULES%/*}/.maicontrol-bbr.XXXXXXXX") || return 1
+        install -m 0644 "$WORK/bbr.conf" "$staged" && mv -nT -- "$staged" "$BBR_RULES" || return 1
+        [[ ! -e $staged ]] || return 1
+    fi
+    cmp -s "$WORK/bbr.conf" "$BBR_RULES" || return 1
+    trap - EXIT
+    ok 'BBR и CAKE выбраны по умолчанию. Настройки сохранены в sysctl.d.'
+)
 
 # Значение all/disable_ipv6 не всегда совпадает с флагами интерфейсов.
 ipv6_state() {
@@ -1062,8 +1238,17 @@ section_title() {
 menu_item() {
     local LC_ALL=C.UTF-8
     local number=$1 label=$2 hint=${3:-} key=$green note=${5:-$dim}
+    # Оставляем место для статуса в узком терминале.
+    if (( screen_cols < 51 )); then
+        case "$label" in
+            'Настроить и включить UFW') label='Включить UFW' ;;
+            'Настроить ротацию логов') label='Ротация логов' ;;
+            'Проверить обновление скрипта') label='Проверить обновление' ;;
+            'Отключить ICMP для IPv4') label='Отключить ICMPv4' ;;
+            'Перезапустить RemnaNode') label='Рестарт RemnaNode' ;;
+        esac
+    fi
     if [[ $number == 0 || $number == "$uninstall_item" ]]; then key=$red; fi
-    if [[ $number == 1 ]]; then note=$yellow; fi
     if [[ $number == 3 ]]; then note=$accent; fi
     printf '  %s%2s)%s  %s' "$key" "$number" "$reset" "$label"
     if [[ -n $hint ]]; then
@@ -1090,8 +1275,9 @@ menu_labels=(
     'Установить multitest'
     'Ограничить торренты'
     'Отключить ICMP для IPv4'
-    'Проверить обновление скрипта'
+    'Включить BBR + CAKE'
     'Отключить IPv6'
+    'Проверить обновление скрипта'
 )
 # Удаление всегда идёт после остальных действий, перед выходом.
 uninstall_item=${#menu_labels[@]}
@@ -1157,16 +1343,149 @@ ssh_menu_item() {
     fi
 }
 
+password_menu_item() {
+    local label=${menu_labels[1]} info
+    info=$(LC_ALL=C passwd -S root 2>/dev/null) || info=''
+    case "$info" in
+        'root P '*)  menu_item 1 "$label" 'Пароль задан' 'задан' "$green" ;;
+        'root L '*)  menu_item 1 "$label" 'Пароль заблокирован' 'блок.' "$yellow" ;;
+        'root NP '*) menu_item 1 "$label" 'Пароль не задан' 'не задан' "$red" ;;
+        *)           menu_item 1 "$label" 'Статус пароля недоступен' '?' ;;
+    esac
+}
+
+menu_ufw_state() {
+    if has ufw; then ufw_state 2>/dev/null || echo unknown; else echo missing; fi
+}
+
 ufw_menu_item() {
-    local label=${menu_labels[4]} state
-    if ! has ufw; then
-        menu_item 4 "$label" 'UFW не установлен' 'нет' "$yellow"
-    elif ! state=$(ufw_state 2>/dev/null); then
-        menu_item 4 "$label" 'Статус UFW недоступен' '?' "$dim"
-    elif [[ $state == active ]]; then
-        menu_item 4 "$label" 'UFW включён' 'вкл.' "$green"
+    local label=${menu_labels[4]}
+    case "${1:-$(menu_ufw_state)}" in
+        missing)  menu_item 4 "$label" 'UFW не установлен' 'нет' "$red" ;;
+        active)   menu_item 4 "$label" 'UFW включён' 'вкл.' "$green" ;;
+        inactive) menu_item 4 "$label" 'UFW выключен' 'выкл.' "$red" ;;
+        *)        menu_item 4 "$label" 'Статус UFW недоступен' '?' ;;
+    esac
+}
+
+icmp_menu_item() {
+    local label=${menu_labels[11]} state=$1
+    if [[ $state == active ]]; then
+        state=$(build_icmp_rules "$UFW_RULES" status 2>/dev/null) || state=unknown
+    fi
+    case "$state" in
+        accept)   menu_item 11 "$label" 'ICMP разрешён в UFW' 'разрешён' "$green" ;;
+        drop)     menu_item 11 "$label" 'ICMP заблокирован в UFW' 'блок.' "$red" ;;
+        mixed)    menu_item 11 "$label" 'ICMP частично заблокирован' 'частично' "$yellow" ;;
+        missing)  menu_item 11 "$label" 'UFW не установлен' 'нет UFW' "$red" ;;
+        inactive) menu_item 11 "$label" 'UFW выключен' 'UFW выкл.' "$yellow" ;;
+        *)        menu_item 11 "$label" 'Статус ICMP недоступен' '?' ;;
+    esac
+}
+
+service_menu_item() {
+    local number=$1 unit=$2 label=${menu_labels[$1]} status
+    if ! status=$(timeout 2s systemctl show -p LoadState -p ActiveState "$unit.service" 2>/dev/null); then
+        [[ $status == *LoadState=not-found* ]] || status=''
+    fi
+    case "$status" in
+        *LoadState=not-found*) menu_item "$number" "$label" "$unit не установлен" 'нет' "$red" ;;
+        *ActiveState=active*) menu_item "$number" "$label" "$unit запущен" 'запущен' "$green" ;;
+        *ActiveState=inactive*) menu_item "$number" "$label" "$unit остановлен" 'стоп' "$red" ;;
+        *ActiveState=failed*) menu_item "$number" "$label" "$unit завершился с ошибкой" 'ошибка' "$red" ;;
+        *) menu_item "$number" "$label" "Статус $unit недоступен" '?' ;;
+    esac
+}
+
+node_configured() {
+    [[ -f $NODE_DIR/docker-compose.yml || -f $NODE_DIR/docker-compose.yaml ||
+       -f $NODE_DIR/compose.yml || -f $NODE_DIR/compose.yaml ]]
+}
+
+node_menu_item() {
+    local label=${menu_labels[5]} states state running=0 total=0
+    if ! node_configured; then
+        menu_item 5 "$label" 'Нет файла Compose' 'нет' "$red"
+    elif ! has docker; then
+        menu_item 5 "$label" 'Docker не установлен' 'нет Docker' "$red"
+    elif ! states=$(timeout 2s docker --host unix:///var/run/docker.sock ps -a \
+            --filter "label=com.docker.compose.project.working_dir=$NODE_DIR" --format '{{.State}}' 2>/dev/null); then
+        menu_item 5 "$label" 'Статус Docker недоступен' '?'
+    elif [[ -z $states ]]; then
+        menu_item 5 "$label" 'Контейнеры не найдены' 'нет' "$yellow"
     else
-        menu_item 4 "$label" 'UFW выключен' 'выкл.' "$red"
+        while read -r state; do
+            (( ++total ))
+            if [[ $state == running ]]; then (( ++running )); fi
+        done <<< "$states"
+        if (( running == total )); then
+            menu_item 5 "$label" 'RemnaNode запущена' 'запущена' "$green"
+        elif (( running )); then
+            menu_item 5 "$label" "Контейнеры запущены: $running/$total" "$running/$total" "$yellow"
+        else
+            menu_item 5 "$label" 'RemnaNode не запущена' 'стоп' "$red"
+        fi
+    fi
+}
+
+node_install_menu_item() {
+    local port hint='Нет конфига' compact='нет' color=$red
+    if node_configured; then hint='Есть конфиг'; compact='конфиг'; color=$green; fi
+    if port=$(saved_node_port); then
+        hint+=" · Порт из UFW: $port"
+        compact=$port
+    fi
+    menu_item 7 "${menu_labels[7]}" "$hint" "$compact" "$color"
+}
+
+rotation_menu_item() {
+    local label=${menu_labels[8]}
+    if ! has logrotate; then
+        menu_item 8 "$label" 'logrotate не установлен' 'нет' "$red"
+    elif [[ -s $ROTATE_CONFIG ]] && create_rotation | cmp -s - "$ROTATE_CONFIG"; then
+        menu_item 8 "$label" 'Настроена · 50 МБ × 5' 'готово' "$green"
+    elif [[ -s $ROTATE_CONFIG ]]; then
+        menu_item 8 "$label" 'Другие правила logrotate' 'свои' "$yellow"
+    else
+        menu_item 8 "$label" 'logrotate есть · нет правил' 'нет правил' "$yellow"
+    fi
+}
+
+installation_menu_item() {
+    local file="$BIN_DIR/$2"
+    if [[ -f $file && -x $file ]]; then
+        menu_item "$1" "${menu_labels[$1]}" 'Установлен' 'есть' "$green"
+    elif [[ -e $file || -L $file ]]; then
+        menu_item "$1" "${menu_labels[$1]}" 'Команда недоступна' 'ошибка' "$yellow"
+    else
+        menu_item "$1" "${menu_labels[$1]}" 'Не установлен' 'нет' "$red"
+    fi
+}
+
+update_menu_item() {
+    local label=${menu_labels[14]}
+    case "$last_update_check" in
+        '')      menu_item 14 "$label" "Запущена v$VERSION" "v$VERSION" "$accent" ;;
+        current) menu_item 14 "$label" "v$VERSION · актуальна" 'актуальна' "$green" ;;
+        newer)   menu_item 14 "$label" 'Локальная версия новее' 'новее' "$green" ;;
+        error)   menu_item 14 "$label" 'Ошибка проверки' 'ошибка' "$red" ;;
+        *)       menu_item 14 "$label" "Доступна v$last_update_check" 'есть' "$yellow" ;;
+    esac
+}
+
+bbr_menu_item() {
+    local label=${menu_labels[12]} values cc queue
+    if ! values=$(bbr_defaults); then
+        menu_item 12 "$label" 'Параметры недоступны' '?'
+        return
+    fi
+    read -r cc queue <<< "$values"
+    if [[ $values == 'bbr cake' ]]; then
+        menu_item 12 "$label" 'BBR и CAKE включены' 'вкл.' "$green"
+    elif [[ $cc == bbr || $queue == cake ]]; then
+        menu_item 12 "$label" "Частично · $cc + $queue" 'частично' "$yellow"
+    else
+        menu_item 12 "$label" "Выкл. · $cc + $queue" 'выкл.' "$red"
     fi
 }
 
@@ -1182,11 +1501,11 @@ ipv6_menu_item() {
 }
 
 show_menu() {
-    local node_port
+    local firewall
     measure_terminal
-    # Резервируем три заголовка, отступ перед удалением и строку ввода.
+    # Резервируем три заголовка, отступ перед управлением скриптом и строку ввода.
     local spare=$((screen_rows - ${#menu_labels[@]} - 5)) prefix_width
-    if (( screen_cols >= 76 && spare >= 4 )); then
+    if (( screen_cols >= 76 && spare >= 3 )); then
         show_logo
         spare=$((spare - 4))
         printf '     %sv%-9s%s' "$yellow" "$VERSION" "$reset"
@@ -1207,30 +1526,28 @@ show_menu() {
         if (( spare >= 4 )); then printf '\n'; fi
         section_title "$accent" 'СЕРВЕР'
     fi
-    menu_item 1 "${menu_labels[1]}" 'показ пароля один раз' 'один раз'
+    password_menu_item
     system_menu_item
     ssh_menu_item
-    ufw_menu_item
+    firewall=$(menu_ufw_state)
+    ufw_menu_item "$firewall"
     if (( spare >= 6 )); then printf '\n'; fi
-    section_title "$violet" 'НОДА И ОБСЛУЖИВАНИЕ'
-    menu_item 5 "${menu_labels[5]}" 'с обновлением или без'
-    menu_item 6 "${menu_labels[6]}" 'cron · по средам в 03:00'
-    if node_port=$(saved_node_port); then
-        menu_item 7 "${menu_labels[7]}" "Порт из UFW: $node_port" "$node_port" "$accent"
-    else
-        menu_item 7 "${menu_labels[7]}" 'Docker Compose'
-    fi
-    menu_item 8 "${menu_labels[8]}" 'logrotate · очистка'
+    if (( spare >= 0 )); then section_title "$violet" 'НОДА И ОБСЛУЖИВАНИЕ'; fi
+    node_menu_item
+    service_menu_item 6 cron
+    node_install_menu_item
+    rotation_menu_item
     if (( spare >= 6 )); then printf '\n'; fi
     section_title "$yellow" 'ИНСТРУМЕНТЫ И СЕТЬ'
-    menu_item 9 "${menu_labels[9]}" 'диагностика сервера'
-    menu_item 10 "${menu_labels[10]}" 'tblocker'
-    menu_item 11 "${menu_labels[11]}" 'UFW · INPUT и FORWARD'
-    menu_item 12 "${menu_labels[12]}" 'maicontrol · GitHub'
+    installation_menu_item 9 multitest
+    service_menu_item 10 tblocker
+    icmp_menu_item "$firewall"
+    bbr_menu_item
     ipv6_menu_item
     printf '\n'
-    menu_item "$uninstall_item" "${menu_labels[uninstall_item]}" 'с подтверждением'
-    if (( spare >= 2 )); then printf '\n'; fi
+    update_menu_item
+    installation_menu_item "$uninstall_item" maicontrol
+    if (( spare >= 1 )); then printf '\n'; fi
     menu_item 0 "${menu_labels[0]}"
     if (( spare >= 3 )); then printf '\n'; fi
 }
@@ -1241,7 +1558,7 @@ run_action() {
         printf '\n'
     fi
     case "$1" in
-        1) start_action 'сменить пароль root' && change_password ;;
+        1) start_action 'сменить пароль root и показать его один раз' && change_password ;;
         2) update_system ;;
         3) edit_ssh ;;
         4) configure_ufw ;;
@@ -1252,8 +1569,9 @@ run_action() {
         9) install_multitest ;;
         10) install_tblocker ;;
         11) disable_icmp ;;
-        12) update_maicontrol menu ;;
+        12) enable_bbr_cake ;;
         13) disable_ipv6 ;;
+        14) update_maicontrol menu ;;
         "$uninstall_item") uninstall_from_menu ;;
         *) fail "Выберите пункт от 0 до $uninstall_item." ;;
     esac

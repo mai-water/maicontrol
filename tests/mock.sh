@@ -8,6 +8,9 @@ printf '%s %s\n' "$cmd" "$*" >> "$TEST_AREA/calls"
 if [[ ${FAIL_COMMAND:-} == "$cmd $*" ]]; then exit 1; fi
 case "$cmd" in
     openssl) echo 'abc1234567890ABCdefghij123456789' ;;
+    passwd)
+        [[ $* == '-S root' ]] || exit 99
+        echo "root ${FAKE_PASSWD:-P} 01/01/2020 0 99999 7 -1" ;;
     chpasswd) cat > "$TEST_AREA/password" ;;
     nano)
         [[ $1 == docker-compose.yml ]] || exit 1
@@ -65,6 +68,10 @@ echo "mock installer" >> "$TEST_AREA/calls"
 INSTALLER
         ;;
     docker)
+        if [[ $1 == --host ]]; then
+            [[ $2 == unix:///var/run/docker.sock && $3 == ps ]] || exit 99
+            echo "${FAKE_DOCKER-running}"
+        fi
         if [[ $* == 'compose logs -f' && ${STOP_LOGS:-} == yes ]]; then exit 130; fi ;;
     apt)
         [[ $* == 'list --upgradable' ]] || exit 99
@@ -74,12 +81,28 @@ INSTALLER
         if [[ " $* " == *' dist-upgrade '* ]]; then : > "$TEST_AREA/upgrades"; fi ;;
     systemctl)
         case "$*" in
+            'show -p LoadState -p ActiveState '*)
+                case "${FAKE_SERVICE:-active}" in
+                    missing) printf 'LoadState=not-found\nActiveState=inactive\n' ;;
+                    *) printf 'LoadState=loaded\nActiveState=%s\n' "${FAKE_SERVICE:-active}" ;;
+                esac ;;
             'enable maicontrol-ipv6.service') echo enabled > "$TEST_AREA/ipv6-unit" ;;
             'disable maicontrol-ipv6.service') echo disabled > "$TEST_AREA/ipv6-unit" ;;
             'is-enabled maicontrol-ipv6.service')
                 if [[ -s $TEST_AREA/ipv6-unit ]]; then cat "$TEST_AREA/ipv6-unit"; else echo disabled; exit 1; fi ;;
         esac ;;
+    modprobe) [[ $1 == sch_cake || $1 == tcp_bbr ]] || exit 99 ;;
     sysctl)
+        case "$*" in
+            '-n net.ipv4.tcp_congestion_control net.core.default_qdisc')
+                printf '%s\n' "$(<"$TEST_AREA/cc")" "$(<"$TEST_AREA/queue")"
+                exit 0 ;;
+            '-q -w net.core.default_qdisc='*)
+                echo "${3#*=}" > "$TEST_AREA/queue"; exit 0 ;;
+            '-q -w net.ipv4.tcp_congestion_control='*)
+                if [[ ${IGNORE_BBR:-} != yes ]]; then echo "${3#*=}" > "$TEST_AREA/cc"; fi
+                exit 0 ;;
+        esac
         [[ $* == "-q -p $TEST_AREA/sysctl.d/99-zz-maicontrol-ipv6.conf" ]] || exit 99
         grep -Fxq 'net.ipv6.conf.default.disable_ipv6 = 1' "$3" || exit 1
         grep -Fxq 'net.ipv6.conf.all.disable_ipv6 = 1' "$3" || exit 1
@@ -87,6 +110,18 @@ INSTALLER
             if [[ ${IGNORE_IFACE:-} == yes && $flag == */eth0/* ]]; then continue; fi
             echo 1 > "$flag"
         done ;;
-    logrotate) ;;
+    logrotate)
+        [[ $2 == "$TEST_AREA/work/remnanode" ]] || exit 99
+        grep -Fxq "$TEST_AREA/log/remnanode/*.log {" "$2" || exit 99
+        if [[ $1 == -f ]]; then
+            for file in "$TEST_AREA/log/remnanode/"*.log; do
+                if [[ -s $file && ! -L $file ]]; then
+                    cp -- "$file" "$file.1.gz"
+                    : > "$file"
+                fi
+            done
+        else
+            [[ $1 == -d ]] || exit 99
+        fi ;;
     *) exit 99 ;;
 esac

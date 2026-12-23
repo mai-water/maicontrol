@@ -15,6 +15,7 @@ report_failure() {
 trap 'report_failure "$LINENO"' ERR
 unset SSH_CONNECTION FAIL_COMMAND FAKE_UFW STOP_LOGS BUSY_PORT FAIL_STAGED MISSING_LISTENER UFW_REPLY
 unset SSH_CLIENT IGNORE_IFACE
+unset FAKE_DOCKER FAKE_SERVICE FAKE_PASSWD IGNORE_BBR
 BIN_DIR=$TEST_AREA/local
 BACKUP_DIR=$TEST_AREA/backups
 STATE_DIR=$TEST_AREA/state
@@ -22,6 +23,7 @@ APT_STATE=$TEST_AREA/apt
 WORK=$TEST_AREA/work
 SSH_CONFIG=$TEST_AREA/sshd_config
 UFW_RULES=$TEST_AREA/before.rules
+BBR_RULES=$TEST_AREA/sysctl.d/99-zz-maicontrol-bbr-cake.conf
 IPV6_CONF=$TEST_AREA/ipv6
 IPV6_RULES=$TEST_AREA/sysctl.d/99-zz-maicontrol-ipv6.conf
 IPV6_UNIT=$TEST_AREA/systemd/maicontrol-ipv6.service
@@ -32,10 +34,12 @@ CALLS=$TEST_AREA/calls
 OUT=$TEST_AREA/output
 mkdir -p "$TEST_AREA/bin" "$WORK"
 export PATH="$TEST_AREA/bin:/usr/bin:/bin"
-for cmd in apt apt-get systemctl sysctl ufw sshd ss iptables-restore docker nano curl openssl chpasswd logrotate crontab; do
+for cmd in apt apt-get systemctl sysctl modprobe ufw sshd ss iptables-restore docker nano curl openssl passwd chpasswd logrotate crontab; do
     install -m 755 tests/mock.sh "$TEST_AREA/bin/$cmd"
     [[ $(type -P "$cmd") == "$TEST_AREA/bin/$cmd" ]] || exit 1
 done
+echo cubic > "$TEST_AREA/cc"
+echo fq_codel > "$TEST_AREA/queue"
 
 check_line() {
     if ! grep -Fxq -- "$2" "$1"; then
@@ -64,7 +68,7 @@ check_cancel() (
         menu_loop > "$OUT" 2>&1
         read -r end
     } <<< "$1"$'\n'"${2-0}"$'\n0\nend'
-    [[ $end == end && $(grep -Fc 'Выберите пункт [0–14]: ' "$OUT") == 2 ]]
+    [[ $end == end && $(grep -Fc 'Выберите пункт [0–15]: ' "$OUT") == 2 ]]
     grep -Fq '0 — отмена' "$OUT"
     if grep -Eq 'Вернуться в меню|Действие не завершено|Нужен номер порта' "$OUT"; then exit 1; fi
 )
@@ -82,21 +86,23 @@ reject install_command "$TEST_AREA/absent.sh" maicontrol
 grep -Fq 'Не удалось установить maicontrol' "$OUT"
 cmp ./maicontrol.sh "$BIN_DIR/maicontrol"
 bash "$BIN_DIR/maicontrol" --preview > "$OUT"
-[[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 15 ]]
-grep -Fq '12)  Проверить обновление скрипта' "$OUT"
+[[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 16 ]]
+grep -Fq '14)  Проверить обновление скрипта' "$OUT"
+grep -Fq '12)  Включить BBR + CAKE' "$OUT"
 grep -Fq '13)  Отключить IPv6' "$OUT"
-grep -Fq '14)  Удалить maicontrol' "$OUT"
+grep -Fq '15)  Удалить maicontrol' "$OUT"
 if grep -Fq $'\e[' "$OUT"; then exit 1; fi
 reject main --unknown
 pass 'Установка, предпросмотр и проверка аргументов'
 
 check_menu_tail() {
-    # Последнее действие отделено пустой строкой, за ним только выход.
+    # Обновление и удаление отделены от остальных действий одной пустой строкой.
     awk '
         /[0-9]+\)  / {previous = last; last = $1}
-        /[0-9]+\)  Удалить maicontrol/ {item = $1; gap = (prev_line == "")}
+        /14\)  Проверить обновление/ {gap = (prev_line == "" && previous == "13)"); update = NR}
+        /15\)  Удалить maicontrol/ {item = $1; together = (NR == update + 1)}
         {prev_line = $0}
-        END {exit !(gap && item == previous && last == "0)")}
+        END {exit !(gap && together && item == previous && last == "0)")}
     ' "$OUT"
 }
 
@@ -105,7 +111,7 @@ check_menu_tail() {
     check_menu_tail
     COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
     check_menu_tail
-    grep -Fq 'показ пароля один раз' "$OUT"
+    grep -Fq 'Пароль задан' "$OUT"
     grep -Fq '██▄' "$OUT"
     [[ $(wc -l < "$OUT") -lt 24 && $(wc -L < "$OUT") -lt 80 ]]
     LC_ALL=C COLUMNS=80 LINES=24 show_menu </dev/null > "$TEST_AREA/menu-c"
@@ -113,13 +119,13 @@ check_menu_tail() {
     COLUMNS=40 LINES=20 show_menu </dev/null > "$OUT"
     check_menu_tail
     grep -Fq 'maicontrol' "$OUT"
-    grep -Fq '· один раз' "$OUT"
+    grep -Fq '· задан' "$OUT"
     [[ $(wc -l < "$OUT") -lt 20 && $(wc -L < "$OUT") -lt 40 ]]
     for mode in xterm xterm-256color; do
         TERM=$mode set_palette
         COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
         grep -Fq "${green}13)${reset}  Отключить IPv6" "$OUT"
-        grep -Fq "${red}14)${reset}  Удалить maicontrol" "$OUT"
+        grep -Fq "${red}15)${reset}  Удалить maicontrol" "$OUT"
         return_prompt <<< '' > "$OUT" 2>&1
         [[ $(tail -n 1 "$OUT") == "  ${green}❯  ${bold}${accent}Вернуться в меню — Enter${reset}: " ]]
         if grep -Eq '(\[|;)(4[0-9]|10[0-7])(;|m)' "$OUT"; then exit 1; fi
@@ -131,7 +137,7 @@ check_menu_tail() {
 pass 'Меню 80×24 и 40×20, подсветка Enter и чистый вывод без ANSI'
 
 menu_loop <<< 0 > "$OUT" 2>&1
-[[ $(tail -n 1 "$OUT") == '  ❯ Выберите пункт [0–14]: ' ]]
+[[ $(tail -n 1 "$OUT") == '  ❯ Выберите пункт [0–15]: ' ]]
 reject run_action 1 <<< 0
 [[ $(tail -n 1 "$OUT") == '  Ваш выбор: ' ]]
 for item in 2 5; do
@@ -140,13 +146,13 @@ for item in 2 5; do
 done
 reject run_action 6 <<< 0
 [[ $(tail -n 1 "$OUT") == '  Выберите действие: ' ]]
-reject run_action 14 <<< $'9\n0'
+reject run_action 15 <<< $'9\n0'
 [[ $(tail -n 1 "$OUT") == '  Ваш ответ: ' ]]
 [[ $(grep -Fc 'Ваш ответ: ' "$OUT") == 2 ]]
 pass 'Двоеточие и пробел перед вводом в меню, подменю и при повторном подтверждении'
 
 printf 'Port 22\n' > "$SSH_CONFIG"
-for item in 1 2 4 5 6 10 14; do check_cancel "$item"; done
+for item in 1 2 4 5 6 10 15; do check_cancel "$item"; done
 check_cancel 1 $'2\n0'
 check_cancel 6 ''
 check_cancel 4 $'22\n0'
@@ -184,8 +190,10 @@ reject main update extra
 remote="$TEST_AREA/remote.sh"
 installed="$BIN_DIR/maicontrol"
 cp ./maicontrol.sh "$remote"
-run_action 12 </dev/null > "$OUT" 2>&1
+run_action 14 </dev/null > "$OUT" 2>&1
 grep -Fq "У вас последняя версия maicontrol v$VERSION." "$OUT"
+update_menu_item > "$WORK/update-state"
+grep -Fq 'актуальна' "$WORK/update-state"
 if grep -Fq '0 — отмена' "$OUT"; then exit 1; fi
 cmp "$installed" ./maicontrol.sh
 FAIL_COMMAND=$(grep '^curl ' "$CALLS") reject update_maicontrol cli
@@ -202,9 +210,9 @@ pass 'Актуальная версия, ошибка загрузки, неве
 sed 's/^VERSION=.*/VERSION=1.9.0/' ./maicontrol.sh > "$installed"
 cp "$installed" "$TEST_AREA/old"
 sed 's/^VERSION=.*/VERSION=1.10.0/' ./maicontrol.sh > "$remote"
-check_cancel 12
+check_cancel 14
 cmp "$installed" "$TEST_AREA/old"
-check_cancel 12 1
+check_cancel 14 1
 grep -Fq 'Доступно обновление maicontrol v1.9.0 → v1.10.0.' "$OUT"
 [[ $(grep -Fc '0 — отмена' "$OUT") == 1 ]]
 cmp "$installed" "$TEST_AREA/old"
@@ -214,7 +222,7 @@ cmp "$installed" "$TEST_AREA/old"
     confirm() {
         sed 's/^VERSION=.*/VERSION=2.0.0/' ./maicontrol.sh > "$BIN_DIR/maicontrol"
     }
-    reject run_action 12 <<< ''
+    reject run_action 14 <<< ''
     [[ $(script_version "$installed") == 2.0.0 ]]
 )
 cp "$TEST_AREA/old" "$installed"
@@ -243,30 +251,30 @@ main "$@"
 # maicontrol EOF
 UPDATE
 mkdir "$TEST_AREA/restart"
-(WORK="$TEST_AREA/restart" menu_loop <<< $'12\n2\n\n') > "$OUT" 2>&1
+(WORK="$TEST_AREA/restart" menu_loop <<< $'14\n2\n\n') > "$OUT" 2>&1
 grep -Fq 'Вернуться в меню — Enter: ' "$OUT"
 grep -Fq 'Новое меню 1.11.0' "$OUT"
 [[ ! -e $TEST_AREA/restart ]]
 cmp "$installed" "$remote"
-pass 'Установка из пункта 12 и открытие новой версии по Enter'
+pass 'Установка из пункта 14 и открытие новой версии по Enter'
 
 echo 'keep' > "$BIN_DIR/keep"
-menu_loop <<< $'14\n\n14\n1\n0' > "$OUT" 2>&1
+menu_loop <<< $'15\n\n15\n1\n0' > "$OUT" 2>&1
 [[ $(grep -Fc 'Удалить maicontrol и закрыть меню?' "$OUT") == 2 ]]
 if grep -Eq 'Вернуться в меню|Действие не завершено' "$OUT"; then exit 1; fi
 cmp "$installed" "$remote"
 mkdir -p "$TEST_AREA/blocked-delete/maicontrol"
-BIN_DIR="$TEST_AREA/blocked-delete" menu_loop <<< $'14\n2\n\n0' > "$OUT" 2>&1
+BIN_DIR="$TEST_AREA/blocked-delete" menu_loop <<< $'15\n2\n\n0' > "$OUT" 2>&1
 grep -Fq 'Действие не завершено' "$OUT"
 grep -Fq 'Вернуться в меню — Enter: ' "$OUT"
-menu_loop <<< $'14\n2\n\n0' > "$OUT" 2>&1
-grep -Fq '14  /  Удалить maicontrol' "$OUT"
+menu_loop <<< $'15\n2\n\n0' > "$OUT" 2>&1
+grep -Fq '15  /  Удалить maicontrol' "$OUT"
 grep -Fq 'maicontrol удалён' "$OUT"
 if grep -Fq 'Вернуться в меню' "$OUT"; then exit 1; fi
-[[ $(grep -Fc 'Выберите пункт [0–14]: ' "$OUT") == 1 ]]
+[[ $(grep -Fc 'Выберите пункт [0–15]: ' "$OUT") == 1 ]]
 [[ ! -e $installed && -s ./maicontrol.sh ]]
 check_line "$BIN_DIR/keep" 'keep'
-pass 'Пункт 14, отмена через Enter и 1, ошибка удаления и выход после подтверждения'
+pass 'Пункт 15, отмена через Enter и 1, ошибка удаления и выход после подтверждения'
 
 install_command ./maicontrol.sh maicontrol > "$OUT" 2>&1
 reject main uninstall keep
@@ -543,7 +551,7 @@ fi
     [[ $(wc -l < "$OUT") == 1 ]]
     grep -Fq 'Статус UFW недоступен' "$OUT"
     COLUMNS=40 LINES=20 FAKE_UFW=inactive show_menu </dev/null > "$OUT"
-    grep -Fq 'Настроить и включить UFW · выкл.' "$OUT"
+    grep -Fq 'Включить UFW · выкл.' "$OUT"
     [[ $(wc -L < "$OUT") -lt 40 ]]
     TERM=xterm-256color set_palette
     FAKE_UFW=active ufw_menu_item > "$OUT"
@@ -598,10 +606,11 @@ FAIL_COMMAND='ufw --force enable' reject run_action 4 <<< $'\n5554\n192.0.2.1\n2
 run_action 4 <<< $'\n5554\n192.0.2.1\n2' > "$OUT" 2>&1
 [[ $(<"$STATE_DIR/remnanode-port") == 5554 && ! -s $TEST_AREA/ufw-22 ]]
 COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
-grep -Eq '7\)  Установить RemnaNode +Порт из UFW: 5554$' "$OUT"
+grep -Eq '7\)  Установить RemnaNode +Нет конфига · Порт из UFW: 5554$' "$OUT"
 COLUMNS=40 LINES=20 show_menu </dev/null > "$OUT"
 grep -Fq 'Установить RemnaNode · 5554' "$OUT"
 [[ $(wc -L < "$OUT") -lt 40 ]]
+screen_cols=80
 pass 'Порт ноды сохраняется только после успешного включения UFW и виден рядом с пунктом 7'
 
 (
@@ -654,6 +663,21 @@ check_legacy_port() {
 check_legacy_port
 pass 'Старые правила UFW, неизвестный порт, несколько вариантов и повреждённый файл'
 
+run_action 6 <<< 2 > "$OUT" 2>&1
+grep -Fq 'Посмотреть задачи в cron' "$OUT"
+grep -Fq 'У root пока нет задач в cron.' "$OUT"
+[[ ! -e $TEST_AREA/installed-cron ]]
+printf '%s\n' '# Comment' 'SHELL=/bin/bash' '@reboot /usr/bin/backup' > "$TEST_AREA/installed-cron"
+cp "$TEST_AREA/installed-cron" "$WORK/original-cron"
+run_action 6 <<< 2 > "$OUT" 2>&1
+check_line "$OUT" '@reboot /usr/bin/backup'
+if grep -Eq 'SHELL=|# Comment' "$OUT"; then exit 1; fi
+FAIL_COMMAND='crontab -l' reject run_action 6 <<< 2
+grep -Fq 'Не удалось прочитать расписание root.' "$OUT"
+cmp "$TEST_AREA/installed-cron" "$WORK/original-cron"
+if grep -Fvx 'crontab -l' "$CALLS"; then exit 1; fi
+pass 'Просмотр расписания root без записи, перезапуска cron или установки пакетов'
+
 run_action 6 <<< 3 > "$OUT" 2>&1
 [[ $(grep -Fc '0 — отмена' "$OUT") == 1 ]]
 echo '0 3 * * 3 /usr/bin/backup' >> "$TEST_AREA/installed-cron"
@@ -667,7 +691,8 @@ run_action 6 <<< 2 > "$OUT" 2>&1
 check_line "$OUT" '15 3 * * 2 /sbin/reboot'
 run_action 6 <<< 1 > "$OUT" 2>&1
 check_line "$TEST_AREA/installed-cron" '0 3 * * 3 /usr/bin/backup'
-if grep -q 'reboot' "$TEST_AREA/installed-cron"; then exit 1; fi
+if grep -q '/sbin/reboot' "$TEST_AREA/installed-cron"; then exit 1; fi
+check_line "$TEST_AREA/installed-cron" '@reboot /usr/bin/backup'
 FAIL_COMMAND='crontab -l' reject run_action 6 <<< 1
 check_line "$TEST_AREA/installed-cron" '0 3 * * 3 /usr/bin/backup'
 pass 'Пустой crontab, повтор, отключение ребута, чужие задания и ошибка чтения'
@@ -718,28 +743,66 @@ FAIL_COMMAND='docker compose pull' reject run_action 5 <<< 2
 check_line "$CALLS" 'docker compose up -d --pull never'
 pass 'Оба перезапуска, Ctrl+C и сбой pull'
 
-run_action 8 </dev/null > "$OUT" 2>&1
-if grep -Fq '0 — отмена' "$OUT"; then exit 1; fi
-[[ -d $LOG_ROOT/remnanode && -s $ROTATE_CONFIG ]]
 check_cancel 8
+check_cancel 8 ''
+[[ ! -e $ROTATE_CONFIG && ! -d $LOG_ROOT ]]
+mkdir -p "$LOG_ROOT/remnanode" "$LOG_ROOT/subdir"
 echo demo > "$LOG_ROOT/remnanode/demo.log.gz"
+echo active > "$LOG_ROOT/remnanode/demo.log"
+echo keep > "$LOG_ROOT/remnanode/unrelated.gz"
 echo demo > "$LOG_ROOT/service.log"
-check_cancel 8 $'\n0'
-[[ -s $LOG_ROOT/remnanode/demo.log.gz && -s $LOG_ROOT/service.log ]]
-check_cancel 8 $'\n1'
+echo demo > "$LOG_ROOT/subdir/other.log"
+echo binary > "$LOG_ROOT/wtmp"
+echo binary > "$LOG_ROOT/system.journal"
+check_cancel 8 $'1\n1'
 check_line "$ROTATE_CONFIG" '    size 50M'
 check_line "$ROTATE_CONFIG" '    rotate 5'
-[[ -s $LOG_ROOT/remnanode/demo.log.gz ]]
-check_cancel 8 $'\n2\n0'
-grep -Fq 'Для обнуления введите CLEAR /var/log: ' "$OUT"
-[[ ! -e $LOG_ROOT/remnanode/demo.log.gz && -s $LOG_ROOT/service.log ]]
-echo demo > "$LOG_ROOT/remnanode/demo.log.gz"
-run_action 8 <<< $'\n2\n' > "$OUT" 2>&1
-[[ ! -e $LOG_ROOT/remnanode/demo.log.gz && -s $LOG_ROOT/service.log ]]
-echo demo > "$LOG_ROOT/remnanode/demo.log.gz"
-run_action 8 <<< $'\n2\nCLEAR /var/log' > "$OUT" 2>&1
-[[ -f $LOG_ROOT/service.log && ! -s $LOG_ROOT/service.log ]]
-pass 'Ротация и два подтверждения очистки на временных файлах'
+screen_cols=40 rotation_menu_item > "$OUT"
+grep -Fq 'Ротация логов · готово' "$OUT"
+rotation_menu_item > "$OUT"
+grep -Fq 'Настроена · 50 МБ × 5' "$OUT"
+check_cancel 8 $'1\n'
+check_cancel 8 $'2\n0'
+check_cancel 8 $'2\n1'
+[[ -s $LOG_ROOT/remnanode/demo.log.gz && -s $LOG_ROOT/remnanode/demo.log && -s $LOG_ROOT/service.log ]]
+if grep -Fq 'logrotate -f ' "$CALLS"; then exit 1; fi
+pass 'Установка и повторная настройка logrotate без принудительной ротации и удаления'
+
+FAIL_COMMAND="logrotate -f $WORK/remnanode" reject run_action 8 <<< $'2\n2'
+[[ -s $LOG_ROOT/remnanode/demo.log.gz && -s $LOG_ROOT/remnanode/demo.log ]]
+run_action 8 <<< $'1\n2\n2' > "$OUT" 2>&1
+[[ ! -e $LOG_ROOT/remnanode/demo.log.gz && ! -s $LOG_ROOT/remnanode/demo.log ]]
+[[ -s $LOG_ROOT/remnanode/unrelated.gz && -s $LOG_ROOT/service.log ]]
+echo fresh > "$LOG_ROOT/remnanode/demo.log"
+echo config > "$ROTATE_CONFIG"
+rotation_menu_item > "$OUT"
+grep -Fq 'Другие правила logrotate' "$OUT"
+check_cancel 8 $'1\n0'
+run_action 8 <<< $'2\n2' > "$OUT" 2>&1
+[[ ! -e $LOG_ROOT/remnanode/demo.log.1.gz && ! -s $LOG_ROOT/remnanode/demo.log ]]
+check_line "$ROTATE_CONFIG" config
+run_action 8 <<< 2 > "$OUT" 2>&1
+grep -Fq 'для очистки нет' "$OUT"
+pass 'Очистка RemnaNode после установки и при повторном входе, в том числе без старых архивов'
+
+echo fresh > "$LOG_ROOT/remnanode/demo.log"
+check_cancel 8 $'3\n'
+check_cancel 8 $'3\nCLEAR /var/log\n0'
+grep -Fq 'Введите CLEAR без пути' "$OUT"
+grep -Fq 'Введите CLEAR: ' "$OUT"
+[[ -s $LOG_ROOT/service.log && -s $LOG_ROOT/subdir/other.log ]]
+if [[ $OSTYPE == linux* ]]; then
+    ln -s "$LOG_ROOT/wtmp" "$LOG_ROOT/link.log"
+    ln "$LOG_ROOT/system.journal" "$LOG_ROOT/other.log"
+fi
+run_action 8 <<< $'3\nCLEAR' > "$OUT" 2>&1
+[[ -f $LOG_ROOT/service.log && ! -s $LOG_ROOT/service.log && ! -s $LOG_ROOT/subdir/other.log ]]
+[[ -s $LOG_ROOT/remnanode/demo.log && -s $LOG_ROOT/system.journal && -s $LOG_ROOT/wtmp ]]
+check_line "$ROTATE_CONFIG" config
+if grep -q '^logrotate ' "$CALLS"; then exit 1; fi
+run_action 8 <<< 3 > "$OUT" 2>&1
+grep -Fq 'нет логов для очистки' "$OUT"
+pass 'Независимая очистка /var/log только после точного CLEAR с исключением архива, ноды и системных баз'
 
 run_action 9 </dev/null > "$OUT" 2>&1
 check_line "$OUT" 'Установлено! Запуск: multitest'
@@ -754,6 +817,31 @@ check_line "$CALLS" 'mock installer'
 check_line "$CALLS" 'systemctl --no-pager status tblocker'
 pass 'Установщики multitest и tblocker без сетевых обращений'
 
+(
+    TERM=xterm-256color set_palette
+    COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+    [[ $(grep -F 'Установить multitest' "$OUT") == *"${green}Установлен${reset}" ]]
+    grep -Fq "${green}RemnaNode запущена${reset}" "$OUT"
+    grep -Fq "${green}cron запущен${reset}" "$OUT"
+    grep -Fq "${green}tblocker запущен${reset}" "$OUT"
+    mv "$BIN_DIR/multitest" "$TEST_AREA/removed-multitest"
+    FAKE_DOCKER=exited FAKE_SERVICE=missing FAKE_PASSWD=L COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+    [[ $(grep -F 'Установить multitest' "$OUT") == *"${red}Не установлен${reset}" ]]
+    grep -Fq "${yellow}Пароль заблокирован${reset}" "$OUT"
+    grep -Fq "${red}RemnaNode не запущена${reset}" "$OUT"
+    grep -Fq "${red}tblocker не установлен${reset}" "$OUT"
+)
+FAKE_DOCKER=$'running\nexited' node_menu_item > "$OUT"
+grep -Fq 'Контейнеры запущены: 1/2' "$OUT"
+FAKE_SERVICE=inactive service_menu_item 6 cron > "$OUT"
+grep -Fq 'cron остановлен' "$OUT"
+FAIL_COMMAND='systemctl show -p LoadState -p ActiveState tblocker.service' service_menu_item 10 tblocker > "$OUT"
+grep -Fq 'Статус tblocker недоступен' "$OUT"
+installation_menu_item 9 multitest > "$OUT"
+grep -Eq 'Установить multitest +Не установлен' "$OUT"
+if grep -Eq '^(curl|apt-get|modprobe|sysctl -q|systemctl enable|systemctl restart) ' "$CALLS"; then exit 1; fi
+pass 'Актуальные статусы при удалении multitest, изменении пароля, смене состояния служб и контейнеров'
+
 cat > "$UFW_RULES" <<'BEFORE'
 *filter
 # ok icmp codes for INPUT
@@ -767,6 +855,14 @@ cat > "$UFW_RULES" <<'BEFORE'
 COMMIT
 BEFORE
 cp "$UFW_RULES" "$WORK/original"
+icmp_menu_item active > "$OUT"
+grep -Fq 'ICMP разрешён в UFW' "$OUT"
+icmp_menu_item inactive > "$OUT"
+grep -Fq 'UFW выключен' "$OUT"
+sed 's/time-exceeded -j ACCEPT/time-exceeded -j DROP/' "$WORK/original" > "$UFW_RULES"
+icmp_menu_item active > "$OUT"
+grep -Fq 'ICMP частично заблокирован' "$OUT"
+cp "$WORK/original" "$UFW_RULES"
 check_cancel 11
 cmp "$WORK/original" "$UFW_RULES"
 if grep -q '^ufw reload' "$CALLS"; then exit 1; fi
@@ -778,10 +874,53 @@ run_action 11 <<< 2 > "$OUT" 2>&1
 [[ $(grep -c 'source-quench' "$UFW_RULES") == 1 ]]
 [[ $(grep -c 'DROP' "$UFW_RULES") == 3 ]]
 check_line "$UFW_RULES" '-A ufw-before-input -p icmp --icmp-type echo-reply -j ACCEPT'
+icmp_menu_item active > "$OUT"
+grep -Fq 'ICMP заблокирован в UFW' "$OUT"
 echo 'unrecognized' > "$UFW_RULES"
+icmp_menu_item active > "$OUT"
+grep -Fq 'Статус ICMP недоступен' "$OUT"
 reject run_action 11 <<< 2
 check_line "$UFW_RULES" 'unrecognized'
 pass 'Изменение только двух блоков ICMP, повтор и откат UFW'
+
+bbr_menu_item > "$OUT"
+grep -Fq 'cubic + fq_codel' "$OUT"
+check_cancel 12
+check_cancel 12 ''
+FAIL_COMMAND='sysctl -n net.ipv4.tcp_congestion_control net.core.default_qdisc' reject run_action 12 <<< 2
+if grep -Eq '^(modprobe|sysctl -q) ' "$CALLS"; then exit 1; fi
+FAIL_COMMAND='sysctl -q -w net.core.default_qdisc=cake' reject run_action 12 <<< 2
+FAIL_COMMAND='sysctl -q -w net.ipv4.tcp_congestion_control=bbr' reject run_action 12 <<< 2
+check_line "$CALLS" 'sysctl -q -w net.core.default_qdisc=fq_codel'
+IGNORE_BBR=yes reject run_action 12 <<< 2
+[[ $(bbr_defaults) == 'cubic fq_codel' && ! -e $BBR_RULES ]]
+mkdir -p "$TEST_AREA/sysctl.d"
+echo custom > "$BBR_RULES"
+reject run_action 12 <<< 2
+check_line "$BBR_RULES" custom
+mv "$BBR_RULES" "$TEST_AREA/custom-bbr"
+PATH="$TEST_AREA/blocked:$PATH" reject run_action 12 <<< 2
+[[ $(bbr_defaults) == 'cubic fq_codel' && ! -e $BBR_RULES ]]
+pass 'Отмена BBR + CAKE, неподдерживаемое ядро, откат при частичном применении и чужой конфиг'
+
+run_action 12 <<< 2 > "$OUT" 2>&1
+[[ $(bbr_defaults) == 'bbr cake' ]]
+check_line "$CALLS" 'modprobe tcp_bbr'
+check_line "$CALLS" 'modprobe sch_cake'
+check_line "$BBR_RULES" 'net.ipv4.tcp_congestion_control=bbr'
+check_line "$BBR_RULES" 'net.core.default_qdisc=cake'
+cp "$BBR_RULES" "$WORK/original-bbr"
+run_action 12 </dev/null > "$OUT" 2>&1
+grep -Fq 'уже включены' "$OUT"
+[[ $(grep -c '^sysctl -q -w ' "$CALLS") == 2 ]]
+echo cubic > "$TEST_AREA/cc"
+bbr_menu_item > "$OUT"
+grep -Fq 'Частично · cubic + cake' "$OUT"
+run_action 12 <<< 2 > "$OUT" 2>&1
+cmp "$BBR_RULES" "$WORK/original-bbr"
+bbr_menu_item > "$OUT"
+grep -Fq 'BBR и CAKE включены' "$OUT"
+pass 'Применение BBR + CAKE, сохранение, повторный запуск и состояние при одном включённом параметре'
 
 reject run_action 13 <<< 2
 grep -Fq '13  /  Отключить IPv6' "$OUT"
@@ -803,7 +942,7 @@ SSH_CLIENT='2001:db8::1 5555 22' reject run_action 13 <<< 2
 check_cancel 13
 check_cancel 13 ''
 [[ ! -e $IPV6_RULES && ! -e $IPV6_UNIT ]]
-if grep -Eq '^(sysctl |systemctl enable )' "$CALLS"; then exit 1; fi
+if grep -Eq '^(sysctl -q |systemctl enable )' "$CALLS"; then exit 1; fi
 pass 'Статус IPv6 по интерфейсам, защита SSH по IPv6 и отмена'
 
 mkdir -p "$TEST_AREA/sysctl.d"
@@ -830,7 +969,7 @@ if [[ $OSTYPE == linux* ]] && has systemd-analyze; then
 fi
 run_action 13 </dev/null > "$OUT" 2>&1
 grep -Fq 'IPv6 уже выключен' "$OUT"
-[[ $(grep -c '^sysctl ' "$CALLS") == 1 ]]
+[[ $(grep -c '^sysctl -q ' "$CALLS") == 1 ]]
 echo 0 > "$IPV6_CONF/eth0/disable_ipv6"
 sysctl -q -p "$IPV6_RULES"
 [[ $(ipv6_state) == disabled ]]
@@ -840,7 +979,7 @@ pass 'Отключение IPv6 по IPv4, автозагрузка, повто�
 
 menu_loop <<< $'1\n\n\n2\n\n\n42\n\n0' > "$OUT" 2>&1
 [[ $(grep -Fc 'Вернуться в меню — Enter: ' "$OUT") == 3 ]]
-[[ $(grep -Fc 'Выберите пункт [0–14]: ' "$OUT") == 4 ]]
+[[ $(grep -Fc 'Выберите пункт [0–15]: ' "$OUT") == 4 ]]
 grep -Fq '1  /  Сменить пароль root' "$OUT"
 grep -Fq '2  /  Обновить систему' "$OUT"
 grep -Fq 'Обновляю списки пакетов...' "$OUT"
