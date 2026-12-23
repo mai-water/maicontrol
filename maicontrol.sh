@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.5.3
+VERSION=1.5.4
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -398,7 +398,7 @@ edit_ssh() {
     if [[ $state == active ]]; then
         warn 'UFW включён. Для нового порта будет разрешён вход со всех адресов.'
     fi
-    port=$(read_port 'Новый порт SSH (Enter — оставить текущий)' "$old") || return $?
+    port=$(read_port 'Введите новый порт SSH (Enter — без изменений)' "$old") || return $?
     if [[ $port == "$old" ]]; then
         ok "SSH остаётся на порту $old. Изменений нет."
         return 0

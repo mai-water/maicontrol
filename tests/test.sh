@@ -362,6 +362,8 @@ cp "$SSH_CONFIG" "$WORK/original-ssh"
 check_cancel 3
 check_cancel 3 q
 run_action 3 <<< '' > "$OUT" 2>&1
+grep -Fq 'Введите новый порт SSH (Enter — без изменений) [22]  0 — отмена' "$OUT"
+grep -Fq 'SSH остаётся на порту 22.' "$OUT"
 run_action 3 <<< 22 > "$OUT" 2>&1
 reject run_action 3 <<< $'-4\n65536\n22abc'
 [[ $(grep -Fc 'Нужен номер порта' "$OUT") == 3 ]]
@@ -390,7 +392,7 @@ if grep -q 'delete allow' "$CALLS"; then exit 1; fi
 pass 'Откат при отсутствии нового слушателя без удаления существующего правила'
 
 run_action 3 <<< 2222 > "$OUT" 2>&1
-[[ $(grep -Fc 'Новый порт SSH' "$OUT") == 1 ]]
+[[ $(grep -Fc 'Введите новый порт SSH' "$OUT") == 1 ]]
 if grep -Fq '2 — да' "$OUT" || grep -q '^nano ' "$CALLS"; then exit 1; fi
 check_line "$SSH_CONFIG" 'Port 2222'
 tail -n +2 "$SSH_CONFIG" | cmp - "$WORK/original-ssh"
