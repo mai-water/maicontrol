@@ -4,11 +4,29 @@
 
 ## Установка через curl
 
-Выполните на сервере из своего домашнего каталога
+### Новый сервер
+
+Выполните блок целиком в домашнем каталоге под `root`. Если вы вошли обычным пользователем, сначала выполните `sudo -i` или `su -`. Команда проверит наличие `curl` и корневых сертификатов. Если чего-то не хватает, она обновит списки пакетов и установит зависимости.
+
+```bash
+if ! command -v curl >/dev/null || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+    apt-get update && apt-get install -y curl ca-certificates
+fi &&
+curl -fsSL https://raw.githubusercontent.com/mai-water/maicontrol/main/maicontrol.sh -o maicontrol.sh &&
+bash maicontrol.sh --install
+```
+
+Если при установке пакетов APT выдаёт `404 Not Found`, проверьте, что `apt-get update` завершился без ошибок загрузки. У свежего образа сервера могут быть устаревшие списки пакетов.
+
+### Короткая команда, если curl уже установлен
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mai-water/maicontrol/main/maicontrol.sh -o maicontrol.sh && bash maicontrol.sh --install
 ```
+
+Оба варианта сохраняют `maicontrol.sh` в текущем каталоге, заменяя одноимённый файл. Для обновления повторите установку.
+
+### Запуск
 
 Скрипт установит команду в `/usr/local/bin/maicontrol` и напишет
 
@@ -23,8 +41,6 @@ maicontrol
 ```
 
 Под root команда работает без `sudo`. Для другого пользователя скрипт сам вызовет `sudo`. Если `sudo` отсутствует, войдите под root командой `su -` и снова перейдите в каталог со скриптом.
-
-Для обновления повторите установку. Команда заменяет местный файл `maicontrol.sh`. Если `curl` ещё нет, под root выполните `apt-get update && apt-get install -y curl ca-certificates`.
 
 ### Установка из файла
 
