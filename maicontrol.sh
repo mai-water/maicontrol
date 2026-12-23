@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.6.0
+VERSION=1.6.1
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -390,6 +390,48 @@ verify_ssh_port() {
     fi
 }
 
+# Старая сессия на 22 может оставаться открытой после переноса SSH.
+ssh_on_new_port() {
+    local port=$1 mode=service
+    [[ $port != 22 ]] || return 1
+    verify_ssh_port "$SSH_CONFIG" "$port" >/dev/null 2>&1 || return 1
+    if systemctl is-active --quiet ssh.socket; then mode=socket; fi
+    check_ssh_listener "$port" "$mode" >/dev/null 2>&1
+}
+
+remove_default_ssh_rule() {
+    local status listeners
+    local rule='^[[:blank:]]*22/tcp([[:blank:]]+\(v6\))?[[:blank:]]+ALLOW([[:blank:]]+IN)?[[:blank:]]+Anywhere([[:blank:]]+\(v6\))?[[:blank:]]*'
+    if ! status=$(LC_ALL=C ufw status) || [[ ${status%%$'\n'*} != 'Status: active' ]]; then
+        warn 'Не удалось проверить UFW. Проверьте правило 22/tcp вручную.'
+        return 0
+    fi
+    # Удаление по исходному правилу охватывает IPv4 и IPv6. Не трогаем
+    # правила с комментарием, ограничением по адресу или интерфейсу.
+    if grep -Eq "${rule}#" <<< "$status"; then
+        warn 'У правила 22/tcp есть комментарий. Оставляю его без изменений.'
+        return 0
+    fi
+    grep -Eq "${rule}$" <<< "$status" || return 0
+    if ! ssh_on_new_port "$1" || ! listeners=$(ss -H -ltn 'sport = :22' 2>/dev/null); then
+        warn 'Не удалось проверить порты SSH. Оставляю правило 22/tcp.'
+        return 0
+    fi
+    if [[ -n $listeners ]]; then
+        warn 'Порт 22 всё ещё принимает подключения. Оставляю правило 22/tcp.'
+        return 0
+    fi
+    step 'Удаляю общее разрешение 22/tcp в UFW...'
+    if ! ufw --force delete allow 22/tcp; then
+        warn 'Не удалось удалить правило 22/tcp. Проверьте ufw status numbered.'
+    elif ! status=$(LC_ALL=C ufw status) || [[ ${status%%$'\n'*} != 'Status: active' ]] ||
+        grep -Eq "${rule}$" <<< "$status"; then
+        warn 'Не удалось подтвердить удаление правила 22/tcp. Проверьте ufw status numbered.'
+    else
+        ok 'Общее разрешение 22/tcp удалено из UFW.'
+    fi
+}
+
 edit_ssh() {
     local staged original source old port busy state=inactive mode=service
     local ufw_result=''
@@ -408,6 +450,9 @@ edit_ssh() {
     if has ufw; then state=$(ufw_state) || return 1; fi
     if [[ $state == active ]]; then
         warn 'UFW включён. Для нового порта будет разрешён вход со всех адресов.'
+        if [[ $old == 22 ]]; then
+            step 'После успешного переноса SSH уберу общее разрешение 22/tcp, если порт освободится.'
+        fi
     fi
     field_hint 'Enter — без изменений'
     port=$(read_port 'Введите новый порт' "$old") || return $?
@@ -437,6 +482,7 @@ edit_ssh() {
     if cp -- "$staged" "$source" && verify_ssh_port "$SSH_CONFIG" "$port" &&
         restart_ssh "$mode" && check_ssh_listener "$port" "$mode"; then
         ok "Порт SSH изменён: $old → $port."
+        if [[ $state == active && $old == 22 ]]; then remove_default_ssh_rule "$port"; fi
         warn "Проверьте вход на порт $port из второго терминала до закрытия этой сессии."
         return 0
     fi
@@ -516,7 +562,7 @@ show_node_port() {
 }
 
 configure_ufw() {
-    local detected='' current='' ssh_port node_port port panel_ip
+    local detected='' current='' ssh_port node_port port panel_ip cleanup_22=no
     local -a allowed
     step 'Определяю порт SSH для настройки UFW...'
     if has sshd; then detected=$(ssh_ports "$SSH_CONFIG" 2>/dev/null) || detected=''; fi
@@ -530,7 +576,12 @@ configure_ufw() {
     field_hint "${detected:+Enter — принять порт в скобках}"
     ssh_port=$(read_port 'Введите порт SSH' "${detected%%$'\n'*}") || return $?
     allowed=("$ssh_port")
-    if [[ -n $current && $current != "$ssh_port" ]]; then
+    if [[ $detected == "$ssh_port" ]] && ssh_on_new_port "$ssh_port"; then
+        cleanup_22=yes
+    fi
+    if [[ $current == 22 && $cleanup_22 == yes ]]; then
+        step "SSH уже слушает порт $ssh_port. Для старой сессии порт 22 заново не открою."
+    elif [[ -n $current && $current != "$ssh_port" ]]; then
         allowed+=("$current")
         warn "Сохраню доступ и к порту текущей сессии ($current)."
     fi
@@ -546,7 +597,10 @@ configure_ufw() {
     done
     printf 'Входящие TCP: SSH (%s), 80 и 443. Для %s — разрешение с %s.\n' \
         "${allowed[*]}" "$node_port" "$panel_ip"
-    printf 'Исходящие TCP: запрет 25, 465, 587. Существующие правила сохраняются.\n'
+    printf 'Исходящие TCP: запрет 25, 465, 587.\n'
+    if [[ $cleanup_22 == yes ]]; then
+        step 'Если порт 22 свободен, после включения UFW уберу общее разрешение 22/tcp.'
+    fi
     warn 'Проверьте SSH-порт. Пробросы портов Docker могут обходить UFW.'
     confirm 'Применить правила и включить UFW?' || return $?
     ensure_command ufw || return 1
@@ -561,6 +615,7 @@ configure_ufw() {
     step 'Включаю UFW...'
     ufw --force enable || return 1
     ok 'Правила добавлены, UFW включён.'
+    if [[ $cleanup_22 == yes ]]; then remove_default_ssh_rule "$ssh_port"; fi
     remember_node_port "$node_port" || warn "Не удалось запомнить порт RemnaNode $node_port для пункта 7."
     ufw status numbered || warn 'Не удалось вывести список правил. Проверьте его командой ufw status numbered.'
 }

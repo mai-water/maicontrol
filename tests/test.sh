@@ -164,7 +164,7 @@ check_ufw_prompts() {
     reject run_action 4 <<< 0
     [[ $(tail -n 2 "$OUT") == $'  ❯ Enter — принять порт в скобках  0 — отмена\n  Введите порт SSH [77]: ' ]]
     SSH_CONNECTION='192.0.2.1 40000 192.0.2.2 22' reject run_action 4 <<< $'\n0'
-    grep -Fq 'Сохраню доступ и к порту текущей сессии (22).' "$OUT"
+    grep -Fq 'Для старой сессии порт 22 заново не открою.' "$OUT"
     [[ $(tail -n 1 "$OUT") == '  Введите порт RemnaNode: ' ]]
     reject run_action 4 <<< $'\n5554\n0'
     [[ $(tail -n 1 "$OUT") == *'  Введите IPv4-адрес панели Remnawave: ' ]]
@@ -395,6 +395,11 @@ grep -Fq 'Порт не определён' "$OUT"
 pass 'Порт SSH в меню, резервный вывод порта сессии и недоступная конфигурация'
 
 cp "$SSH_CONFIG" "$WORK/original-ssh"
+default_ssh_rules() {
+    printf '%s\n' '22/tcp          ALLOW       Anywhere' \
+        '22/tcp (v6)     ALLOW       Anywhere (v6)' > "$TEST_AREA/ufw-22"
+}
+default_ssh_rules
 check_cancel 3
 check_cancel 3 q
 reject run_action 3 <<< 0
@@ -408,7 +413,7 @@ BUSY_PORT=yes reject run_action 3 <<< 2222
 grep -Fq 'уже занят' "$OUT"
 FAIL_STAGED=yes reject run_action 3 <<< 2222
 cmp "$SSH_CONFIG" "$WORK/original-ssh"
-if grep -Eq '^(nano |ufw allow|systemctl restart)' "$CALLS"; then exit 1; fi
+if grep -Eq '^(nano |ufw allow|ufw --force delete|systemctl restart)' "$CALLS"; then exit 1; fi
 pass 'SSH без изменений при отмене, неверном или занятом порте и ошибке проверки'
 
 FAIL_COMMAND='ufw allow 2222/tcp' reject run_action 3 <<< 2222
@@ -420,6 +425,7 @@ if grep -q 'delete allow' "$CALLS"; then exit 1; fi
 grep -Fq 'Проверьте SSH вручную' "$OUT"
 MISSING_LISTENER=2222 reject run_action 3 <<< 2222
 check_line "$CALLS" 'ufw --force delete allow 2222/tcp'
+[[ -s $TEST_AREA/ufw-22 ]]
 pass 'Сбой UFW и откат файла SSH и нового правила при сбое службы'
 
 UFW_REPLY='Skipping adding existing rule' MISSING_LISTENER=2222 reject run_action 3 <<< 2222
@@ -437,18 +443,36 @@ check_line "$CALLS" 'ufw allow 2222/tcp'
 check_line "$CALLS" 'systemctl restart ssh.socket'
 check_line "$CALLS" 'systemctl restart ssh'
 check_line "$CALLS" 'ss -H -ltnp sport = :2222'
+check_line "$CALLS" 'ufw --force delete allow 22/tcp'
+awk '/^systemctl restart ssh$/ {restarted=1}
+     /^ss -H -ltnp sport = :2222$/ && restarted {ready=1}
+     /^ss -H -ltn sport = :22$/ && ready {checked=1}
+     /^ufw --force delete allow 22\/tcp$/ && !checked {exit 1}' "$CALLS"
+[[ ! -s $TEST_AREA/ufw-22 ]]
+grep -Fq 'Общее разрешение 22/tcp удалено из UFW.' "$OUT"
 SSH_CONNECTION='a 1234 b 22' COLUMNS=80 show_menu </dev/null > "$OUT"
 grep -Fq 'Текущий порт: 2222' "$OUT"
 COLUMNS=40 LINES=20 show_menu </dev/null > "$OUT"
 grep -Fq 'Изменить порт SSH · 2222' "$OUT"
 pass 'Смена порта одним вводом, сохранение Match, UFW и ssh.socket'
 
+default_ssh_rules
+for failed in 'ss -H -ltn sport = :22' 'ufw --force delete allow 22/tcp'; do
+    cp "$WORK/original-ssh" "$SSH_CONFIG"
+    FAIL_COMMAND="$failed" run_action 3 <<< 2222 > "$OUT" 2>&1
+    check_line "$SSH_CONFIG" 'Port 2222'
+    [[ -s $TEST_AREA/ufw-22 ]]
+    grep -Eq 'Оставляю правило 22/tcp|Не удалось удалить правило 22/tcp' "$OUT"
+done
+[[ $(grep -Fxc 'ufw --force delete allow 22/tcp' "$CALLS") == 1 ]]
+pass 'Ошибка проверки порта 22 или удаления правила не откатывает рабочий SSH'
+
 printf '  pOrT 2222 # note\nPermitRootLogin no\n' > "$SSH_CONFIG"
 FAKE_UFW=inactive FAIL_COMMAND='systemctl is-active --quiet ssh.socket' run_action 3 <<< $'080\n2200' > "$OUT" 2>&1
 check_line "$SSH_CONFIG" 'Port 2200'
 check_line "$SSH_CONFIG" '# note'
 check_line "$SSH_CONFIG" 'PermitRootLogin no'
-if grep -Eq '^(ufw allow|systemctl restart ssh.socket)' "$CALLS"; then exit 1; fi
+if grep -Eq '^(ufw allow|ufw --force delete|systemctl restart ssh.socket)' "$CALLS"; then exit 1; fi
 check_line "$CALLS" 'systemctl restart ssh'
 pass 'Замена существующей директивы, повтор ввода, неактивный UFW и ssh.service'
 
@@ -477,6 +501,8 @@ check_line "$SSH_CONFIG.d/20-auth.conf" 'PasswordAuthentication no'
 echo 'Port 2222' > "$SSH_CONFIG.d/30-second.conf"
 reject run_action 3 <<< 3333
 check_line "$SSH_CONFIG.d/10-port.conf" 'Port 2222'
+[[ -s $TEST_AREA/ufw-22 ]]
+if grep -Fxq 'ufw --force delete allow 22/tcp' "$CALLS"; then exit 1; fi
 pass 'Смена порта и откат в sshd_config.d, защита от конфликтов Include'
 
 # На Linux проверяем синтаксис и итоговые параметры настоящим OpenSSH.
@@ -539,13 +565,13 @@ reject run_action 4 <<< $'\n3000\nany'
 if grep -q '^ufw ' "$CALLS"; then exit 1; fi
 pass 'Проверка IP панели и отмена при отсутствии корректного адреса'
 [[ ! -e $STATE_DIR/remnanode-port ]]
+default_ssh_rules
 SSH_CONNECTION='192.0.2.1 40000 192.0.2.2 22' run_action 4 \
     <<< $'\n-1\n443\n2222\n3000\n0.0.0.0/0\n192.0.2.45\n2' > "$OUT" 2>&1
 if grep -Fq 'Проверить правила?' "$OUT"; then exit 1; fi
 grep '^ufw ' "$CALLS" > "$WORK/actual"
 cat > "$WORK/expected" <<'RULES'
 ufw allow 2222/tcp
-ufw allow 22/tcp
 ufw allow 443/tcp
 ufw allow from 192.0.2.45 proto tcp to any port 3000
 ufw allow 80/tcp
@@ -553,25 +579,60 @@ ufw deny out 25/tcp
 ufw deny out 465/tcp
 ufw deny out 587/tcp
 ufw --force enable
+ufw status
+ufw --force delete allow 22/tcp
+ufw status
 ufw status numbered
 RULES
 diff -u "$WORK/expected" "$WORK/actual"
+[[ ! -s $TEST_AREA/ufw-22 ]]
 [[ $(<"$STATE_DIR/remnanode-port") == 3000 ]]
 FAIL_COMMAND='ufw allow 2222/tcp' reject run_action 4 <<< $'\n3000\n192.0.2.45\n2'
 [[ $(grep -c 'ufw --force enable' "$CALLS") == 1 ]]
 pass 'Валидация портов, правила UFW, порядок включения и защита SSH'
 
+default_ssh_rules
 check_cancel 4 $'\n5554\n192.0.2.1\n0'
 FAIL_COMMAND='ufw --force enable' reject run_action 4 <<< $'\n5554\n192.0.2.1\n2'
-[[ $(saved_node_port) == 3000 ]]
+[[ $(saved_node_port) == 3000 && -s $TEST_AREA/ufw-22 ]]
 run_action 4 <<< $'\n5554\n192.0.2.1\n2' > "$OUT" 2>&1
-[[ $(<"$STATE_DIR/remnanode-port") == 5554 ]]
+[[ $(<"$STATE_DIR/remnanode-port") == 5554 && ! -s $TEST_AREA/ufw-22 ]]
 COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
 grep -Eq '7\)  Установить RemnaNode +Порт из UFW: 5554$' "$OUT"
 COLUMNS=40 LINES=20 show_menu </dev/null > "$OUT"
 grep -Fq 'Установить RemnaNode · 5554' "$OUT"
 [[ $(wc -L < "$OUT") -lt 40 ]]
 pass 'Порт ноды сохраняется только после успешного включения UFW и виден рядом с пунктом 7'
+
+(
+    export SSH_CONNECTION='192.0.2.1 40000 192.0.2.2 22'
+    input=$'\n5554\n192.0.2.1\n2'
+    default_ssh_rules
+    BUSY_PORT=yes run_action 4 <<< "$input" > "$OUT" 2>&1
+    grep -Fq 'Порт 22 всё ещё принимает подключения.' "$OUT"
+    if grep -Fxq 'ufw allow 22/tcp' "$CALLS"; then exit 1; fi
+    MISSING_LISTENER=2222 run_action 4 <<< "$input" > "$OUT" 2>&1
+    run_action 4 <<< "2200$input" > "$OUT" 2>&1
+    [[ $(grep -Fxc 'ufw allow 22/tcp' "$CALLS") == 2 && -s $TEST_AREA/ufw-22 ]]
+    : > "$TEST_AREA/ufw-22"
+    run_action 4 <<< "$input" > "$OUT" 2>&1
+    BUSY_PORT=yes run_action 4 <<< "$input" > "$OUT" 2>&1
+    [[ $(grep -Fxc 'ufw allow 22/tcp' "$CALLS") == 2 ]]
+    if grep -Fq 'delete allow' "$CALLS"; then exit 1; fi
+)
+pass 'UFW сохраняет 22 при занятом порте или неподтверждённом переносе и не открывает его повторно после переноса'
+
+FAKE_UFW=$'active\n22/tcp ALLOW IN 192.0.2.1\n22/tcp DENY Anywhere\nOpenSSH ALLOW Anywhere\n2222/tcp ALLOW Anywhere' \
+    remove_default_ssh_rule 2222 > "$OUT" 2>&1
+FAKE_UFW=$'active\n22/tcp ALLOW Anywhere\n22/tcp (v6) ALLOW Anywhere (v6) # custom' \
+    remove_default_ssh_rule 2222 > "$OUT" 2>&1
+if grep -Fq 'delete allow' "$CALLS"; then exit 1; fi
+pass 'Правила с адресом, профилем, комментарием и запреты не удаляются'
+
+FAKE_UFW=$'active\n22/tcp (v6) ALLOW IN Anywhere (v6)' remove_default_ssh_rule 2222 > "$OUT" 2>&1
+check_line "$CALLS" 'ufw --force delete allow 22/tcp'
+grep -Fq 'Не удалось подтвердить удаление правила 22/tcp' "$OUT"
+pass 'Оставшееся разрешение IPv6 после успешного ответа UFW вызывает предупреждение'
 
 check_legacy_port() {
     local STATE_DIR="$TEST_AREA/legacy-state" SSH_CONFIG="$TEST_AREA/legacy-sshd"

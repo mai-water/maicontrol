@@ -35,7 +35,11 @@ case "$cmd" in
             printf 'LISTEN 0 128 0.0.0.0:%s 0.0.0.0:* users:(("sshd",pid=100,fd=3))\n' "${3##*:}"
         fi ;;
     ufw)
-        if [[ $* == status ]]; then echo "Status: ${FAKE_UFW:-active}"; fi
+        if [[ $* == status ]]; then
+            echo "Status: ${FAKE_UFW:-active}"
+            if [[ -s $TEST_AREA/ufw-22 ]]; then cat "$TEST_AREA/ufw-22"; fi
+        fi
+        if [[ $* == '--force delete allow 22/tcp' ]]; then : > "$TEST_AREA/ufw-22"; fi
         if [[ $1 == allow ]]; then echo "${UFW_REPLY:-Rule added}"; fi ;;
     iptables-restore) cat >/dev/null ;;
     crontab)
