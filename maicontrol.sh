@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.7.1
+VERSION=1.7.2
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -1272,10 +1272,9 @@ menu_item() {
     fi
     if [[ $number == 0 ]]; then key=$red; fi
     if [[ $number == "$uninstall_item" ]]; then
-        # Один цвет для номера, названия и статуса до конца строки.
+        # Номер и название пункта удаления целиком красные.
         key=$red
         after_key=''
-        note=''
     fi
     if [[ $number == 3 ]]; then note=$accent; fi
     printf '  %s%2s)%s  %s' "$key" "$number" "$after_key" "$label"
@@ -1575,7 +1574,7 @@ show_menu() {
     ipv6_menu_item
     printf '\n'
     update_menu_item
-    installation_menu_item "$uninstall_item" maicontrol
+    menu_item "$uninstall_item" "${menu_labels[uninstall_item]}"
     if (( spare >= 1 )); then printf '\n'; fi
     menu_item 0 "${menu_labels[0]}"
     if (( spare >= 3 )); then printf '\n'; fi

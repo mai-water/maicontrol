@@ -90,13 +90,14 @@ bash "$BIN_DIR/maicontrol" --preview > "$OUT"
 grep -Fq '14)  Обновление скрипта' "$OUT"
 grep -Fq '12)  Включить BBR + CAKE' "$OUT"
 grep -Fq '13)  Отключить IPv6' "$OUT"
-grep -Fq '15)  Удалить maicontrol' "$OUT"
+check_line "$OUT" '  15)  Удалить maicontrol'
 if grep -Fq $'\e[' "$OUT"; then exit 1; fi
 reject main --unknown
 pass 'Установка, предпросмотр и проверка аргументов'
 
 check_menu_tail() {
     # Обновление и удаление отделены от остальных действий одной пустой строкой.
+    check_line "$OUT" '  15)  Удалить maicontrol'
     awk '
         /[0-9]+\)  / {previous = last; last = $1}
         /14\)  Обновление скрипта/ {gap = (prev_line == "" && previous == "13)"); update = NR}
@@ -125,10 +126,10 @@ check_menu_tail() {
         TERM=$mode set_palette
         COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
         grep -Fq "${green}13)${reset}  Отключить IPv6" "$OUT"
-        check_line "$OUT" "  ${red}15)  Удалить maicontrol              Установлен${reset}"
+        check_line "$OUT" "  ${red}15)  Удалить maicontrol${reset}"
         grep -Fq 'Сейчас · cubic + fq_codel' "$OUT"
-        screen_cols=40 installation_menu_item "$uninstall_item" maicontrol > "$OUT"
-        check_line "$OUT" "  ${red}15)  Удалить maicontrol · есть${reset}"
+        COLUMNS=40 LINES=20 show_menu </dev/null > "$OUT"
+        check_line "$OUT" "  ${red}15)  Удалить maicontrol${reset}"
         return_prompt <<< '' > "$OUT" 2>&1
         [[ $(tail -n 1 "$OUT") == "  ${green}❯  ${bold}${accent}Вернуться в меню — Enter${reset}: " ]]
         if grep -Eq '(\[|;)(4[0-9]|10[0-7])(;|m)' "$OUT"; then exit 1; fi
