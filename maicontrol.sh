@@ -3,12 +3,14 @@
 set +x
 set -o pipefail
 
-VERSION=1.7.2
+VERSION=1.8.0
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
 BACKUP_DIR=/var/backups/maicontrol
 STATE_DIR=/var/lib/maicontrol
+AUTO_DIR=/etc/systemd/system
+AUTO_UNIT=maicontrol-update
 APT_STATE=/var/lib/apt
 SSH_CONFIG=/etc/ssh/sshd_config
 UFW_RULES=/etc/ufw/before.rules
@@ -62,16 +64,6 @@ field_hint() {
     printf '  %s❯%s ' "$green" "$reset" >&2
     if [[ -n ${1:-} ]]; then printf '%s%s%s  ' "$accent" "$1" "$reset" >&2; fi
     printf '%s0 — отмена%s\n' "$violet" "$reset" >&2
-}
-
-start_action() {
-    local reply
-    field_hint "Enter — $1"
-    while :; do
-        ask_field reply 'Ваш выбор' || return $?
-        [[ -z $reply ]] && return 0
-        warn 'Нажмите Enter для запуска или введите 0 для отмены.'
-    done
 }
 
 return_prompt() {
@@ -162,9 +154,6 @@ update_maicontrol() {
     fi
     current=${installed:-$VERSION}
     step "Проверяю обновления maicontrol на GitHub. Текущая версия — v$current."
-    if [[ $mode == menu ]] && ! has curl; then
-        confirm 'Для проверки нужен curl. Установить пакет?' || return $?
-    fi
     last_update_check=error
     if ! download_script "$MAICONTROL_URL" "$candidate"; then
         fail 'Не удалось скачать или проверить maicontrol. Текущая версия сохранена.'
@@ -189,10 +178,7 @@ update_maicontrol() {
     fi
     last_update_check=$latest
     ok "Доступно обновление maicontrol v$current → v$latest."
-    if [[ $mode == menu ]]; then
-        confirm "Установить maicontrol v$latest?" || return $?
-    fi
-    # Пока пользователь выбирал ответ, команду могли обновить или удалить в другой сессии.
+    # За время загрузки команду могли обновить или удалить в другой сессии.
     if [[ -e $target ]]; then
         if [[ $(script_version "$target") != "$installed" ]]; then
             fail 'Установленная версия изменилась. Повторите проверку.'
@@ -211,8 +197,120 @@ update_maicontrol() {
     if [[ $mode == menu ]]; then menu_next='reload'; fi
 }
 
+# Обновление по таймеру использует тот же код проверки и замены, что и ручное.
+auto_unit_text() {
+    case "$1" in
+        service) cat <<UNIT
+# Managed by maicontrol
+[Unit]
+Description=Update maicontrol
+Wants=network-online.target
+After=network-online.target
+ConditionFileIsExecutable=$BIN_DIR/maicontrol
+
+[Service]
+Type=oneshot
+ExecStart=$BIN_DIR/maicontrol update
+TimeoutStartSec=5min
+UNIT
+            ;;
+        timer) cat <<'UNIT'
+# Managed by maicontrol
+[Unit]
+Description=Daily maicontrol update
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+            ;;
+    esac
+}
+
+auto_update_state() {
+    local kind file count=0 state
+    for kind in service timer; do
+        file="$AUTO_DIR/$AUTO_UNIT.$kind"
+        if [[ ! -e $file && ! -L $file ]]; then continue; fi
+        if [[ ! -f $file || -L $file ]] || ! auto_unit_text "$kind" | cmp -s - "$file"; then
+            echo conflict
+            return
+        fi
+        (( ++count ))
+    done
+    if (( count == 0 )); then echo off; return; fi
+    if (( count != 2 )); then echo partial; return; fi
+    if ! state=$(timeout 2s systemctl show -p UnitFileState -p ActiveState "$AUTO_UNIT.timer" 2>/dev/null); then
+        echo unknown
+    elif [[ $state == *UnitFileState=enabled* && $state == *ActiveState=active* ]]; then
+        echo on
+    elif [[ $state == *UnitFileState=disabled* && $state == *ActiveState=inactive* ]]; then
+        echo disabled
+    else
+        echo partial
+    fi
+}
+
+disable_auto_update() {
+    local timer="$AUTO_DIR/$AUTO_UNIT.timer" service="$AUTO_DIR/$AUTO_UNIT.service"
+    case "$(auto_update_state)" in
+        off) return 0 ;;
+        conflict) fail "Файлы $AUTO_UNIT изменены вручную. Проверьте их в $AUTO_DIR."; return 1 ;;
+    esac
+    step 'Отключаю ежедневное обновление maicontrol...'
+    if [[ -f $timer ]]; then systemctl disable --now "$AUTO_UNIT.timer" || return 1; fi
+    # Удаление команды не должно пересекаться с её фоновой заменой.
+    if [[ -f $service ]]; then systemctl stop "$AUTO_UNIT.service" || return 1; fi
+    rm -f -- "$timer" "$service" && systemctl daemon-reload || return 1
+    ok 'Автообновление maicontrol выключено.'
+}
+
+toggle_auto_update() (
+    local state kind file added_timer=no added_service=no enabling=no
+    state=$(auto_update_state)
+    case "$state" in
+        on|partial) disable_auto_update; return $? ;;
+        conflict) fail "В $AUTO_DIR уже есть другие файлы $AUTO_UNIT. Изменений нет."; return 1 ;;
+        unknown) fail 'Не удалось проверить таймер systemd. Изменений нет.'; return 1 ;;
+    esac
+    if [[ ! -f $BIN_DIR/maicontrol || ! -x $BIN_DIR/maicontrol ]]; then
+        fail 'Сначала установите maicontrol командой bash maicontrol.sh --install.'
+        return 1
+    fi
+    step 'Настраиваю ежедневное обновление maicontrol из ветки main...'
+    # shellcheck disable=SC2329,SC2317 # Откат только созданных при этом включении файлов.
+    rollback_timer() {
+        warn 'Не удалось включить автообновление. Отменяю изменения...'
+        if [[ $enabling == yes ]]; then
+            systemctl disable --now "$AUTO_UNIT.timer" || warn "Проверьте $AUTO_UNIT.timer."
+        fi
+        if [[ $added_timer == yes ]]; then rm -f -- "$AUTO_DIR/$AUTO_UNIT.timer"; fi
+        if [[ $added_service == yes ]]; then rm -f -- "$AUTO_DIR/$AUTO_UNIT.service"; fi
+        systemctl daemon-reload || warn 'Проверьте systemd.'
+    }
+    trap rollback_timer EXIT
+    for kind in service timer; do
+        file="$AUTO_DIR/$AUTO_UNIT.$kind"
+        if [[ -e $file ]]; then continue; fi
+        auto_unit_text "$kind" > "$WORK/$AUTO_UNIT.$kind" || return 1
+        install -D -m 0644 "$WORK/$AUTO_UNIT.$kind" "$file" || return 1
+        if [[ $kind == timer ]]; then added_timer=yes; else added_service=yes; fi
+    done
+    systemctl daemon-reload || return 1
+    enabling=yes
+    systemctl enable --now "$AUTO_UNIT.timer" || return 1
+    [[ $(auto_update_state) == on ]] || return 1
+    trap - EXIT
+    ok 'Автообновление включено. Проверка раз в сутки, даже при закрытом меню.'
+)
+
 uninstall_command() {
     local target="$BIN_DIR/maicontrol"
+    disable_auto_update || return 1
     if [[ ! -e $target && ! -L $target ]]; then
         printf 'maicontrol уже удалён.\n'
         return 0
@@ -222,9 +320,8 @@ uninstall_command() {
 }
 
 uninstall_from_menu() {
-    warn "Будет удалён только $BIN_DIR/maicontrol."
+    step "Удаляю $BIN_DIR/maicontrol и его таймер автообновления."
     step 'Настройки сервера, нода и резервные копии останутся на месте.'
-    confirm 'Удалить maicontrol и закрыть меню?' || return $?
     uninstall_command || return 1
     menu_next='exit'
 }
@@ -246,7 +343,7 @@ PASSWORD
 
 apt_refresh_time=0
 update_system() {
-    local mode progress=1
+    local mode progress=1 question='Установить обновления системы без перезагрузки?'
     # Полоса dpkg использует цвет и перемещение курсора в терминале.
     if [[ -n ${NO_COLOR:-} || ${TERM:-} == dumb ]]; then progress=0; fi
     menu_item 1 'Обновить без перезагрузки'
@@ -259,6 +356,8 @@ update_system() {
             *) warn 'Введите 1, 2 или 0.' ;;
         esac
     done
+    if [[ $mode == 2 ]]; then question='Установить обновления и сразу перезагрузить сервер?'; fi
+    confirm "$question" || return $?
     step 'Обновляю списки пакетов...'
     if ! apt-get -o APT::Update::Error-Mode=any update; then
         apt_refresh_time=-1
@@ -579,6 +678,8 @@ configure_ufw() {
     if [[ $detected == *$'\n'* ]]; then
         printf '  Порты из настроек SSH: %s\n' "${detected//$'\n'/, }"
     fi
+    warn 'Проверьте порт SSH. UFW включится сразу после ввода адреса панели.'
+    warn 'Пробросы портов Docker могут обходить UFW.'
     field_hint "${detected:+Enter — принять порт в скобках}"
     ssh_port=$(read_port 'Введите порт SSH' "${detected%%$'\n'*}") || return $?
     allowed=("$ssh_port")
@@ -607,8 +708,6 @@ configure_ufw() {
     if [[ $cleanup_22 == yes ]]; then
         step 'Если порт 22 свободен, после включения UFW уберу общее разрешение 22/tcp.'
     fi
-    warn 'Проверьте SSH-порт. Пробросы портов Docker могут обходить UFW.'
-    confirm 'Применить правила и включить UFW?' || return $?
     ensure_command ufw || return 1
     step 'Открываю доступ по SSH и добавляю правила UFW...'
     for port in "${allowed[@]}"; do ufw allow "$port/tcp" || return 1; done
@@ -743,12 +842,8 @@ configure_cron() {
 install_node() (
     show_node_port
     step 'Проверяю зависимости RemnaNode...'
-    if [[ -f $NODE_DIR/docker-compose.yml ]]; then
-        start_action 'открыть существующий файл ноды и применить его' || return $?
-    fi
     if ! has docker; then
         warn 'Docker не найден.'
-        confirm "Загрузить и запустить установщик Docker с $DOCKER_URL?" || return $?
         step 'Начинаю установку Docker...'
         download_script "$DOCKER_URL" "$WORK/get-docker.sh" &&
             sh "$WORK/get-docker.sh" || return 1
@@ -808,7 +903,6 @@ setup_logrotate() {
         return 1
     fi
     if [[ -f $ROTATE_CONFIG ]] && ! cmp -s "$WORK/remnanode" "$ROTATE_CONFIG"; then
-        confirm 'Заменить существующие правила RemnaNode? Сохраню резервную копию.' || return $?
         backup_file "$ROTATE_CONFIG" >/dev/null || return 1
     fi
     install -m 0644 "$WORK/remnanode" "$ROTATE_CONFIG" || return 1
@@ -827,7 +921,6 @@ clean_node_logs() {
         return 1
     fi
     warn 'В /var/log/remnanode будут очищены *.log и удалены их архивы .gz.'
-    confirm 'Очистить логи RemnaNode без возможности восстановления?' || return $?
     # Используем только правила ноды. В установленном файле могут быть другие пути.
     create_rotation > "$WORK/remnanode" || return 1
     step 'Запускаю ротацию RemnaNode...'
@@ -837,7 +930,7 @@ clean_node_logs() {
 }
 
 clean_system_logs() {
-    local reply file
+    local file
     local -a logs
     if [[ ! -d $LOG_ROOT ]]; then ok 'В /var/log нет логов для очистки.'; return 0; fi
     # Каталог ноды обрабатывает только пункт 2. Пропускаем архивы и бинарные журналы.
@@ -846,20 +939,10 @@ clean_system_logs() {
         -print0 > "$WORK/log-list" || return 1
     mapfile -d '' -t logs < "$WORK/log-list" || return 1
     if (( ${#logs[@]} == 0 )); then ok 'В /var/log нет логов для очистки.'; return 0; fi
-    warn "В /var/log будут обнулены файлы (${#logs[@]}). Это необратимо."
+    step "Очищаю логи в /var/log. Файлов — ${#logs[@]}."
     printf '    %q\n' "${logs[@]}"
-    step 'Для подтверждения напишите только слово CLEAR заглавными буквами и нажмите Enter.'
-    field_hint 'Enter — оставить логи'
-    while :; do
-        ask_field reply "Введите ${bold}${accent}CLEAR${reset}" || return $?
-        case "$reply" in
-            CLEAR) break ;;
-            '') return "$CANCELLED" ;;
-            *) warn 'Ничего не очищено. Введите CLEAR без пути или нажмите Enter для отмены.' ;;
-        esac
-    done
     for file in "${logs[@]}"; do
-        # После подтверждения ещё раз проверяем тип файла и количество ссылок.
+        # Перед обнулением ещё раз проверяем тип файла и количество ссылок.
         if ! find "$file" -maxdepth 0 -type f -links 1 -exec truncate -c -s 0 -- {} +; then
             fail 'Очистка прервана. Часть файлов могла быть обнулена.'
             return 1
@@ -879,6 +962,7 @@ configure_logrotate() {
         fi
         menu_item 2 'Очистить логи RemnaNode' 'logrotate · логи и архивы'
         menu_item 3 'Очистить логи в /var/log' 'кроме RemnaNode'
+        warn 'Варианты 2 и 3 сразу очищают выбранные логи. Восстановить их нельзя.'
         field_hint 'Enter — вернуться в меню'
         ask_field choice 'Выберите действие' || return $?
         case "$choice" in
@@ -899,9 +983,6 @@ configure_logrotate() {
 }
 
 install_multitest() {
-    if [[ -e $BIN_DIR/multitest || -L $BIN_DIR/multitest ]]; then
-        confirm 'Заменить установленный multitest?' || return $?
-    fi
     step 'Начинаю установку multitest...'
     printf '  %s%s%s\n' "$dim" "$MULTITEST_URL" "$reset"
     download_script "$MULTITEST_URL" "$WORK/multitest" &&
@@ -937,7 +1018,6 @@ install_tblocker() (
     if [[ ! -f $LOG_ROOT/remnanode/access.log ]]; then
         warn 'Файл access.log пока не найден. Проверьте журнал Xray и том Docker.'
     fi
-    confirm 'Запустить сторонний установщик от root?' || return $?
     step 'Начинаю установку tblocker...'
     cd "$WORK" && download_script "$TBLOCKER_URL" "$WORK/tblocker.sh" || return 1
     prepare_tblocker "$WORK/tblocker.sh" || return 1
@@ -1005,7 +1085,6 @@ disable_icmp() {
     fi
     warn 'В блоках ICMP для INPUT и FORWARD (IPv4) ACCEPT сменится на DROP.'
     warn 'Это затронет ping и служебные сообщения, в том числе определение MTU.'
-    confirm 'Изменить before.rules и перезагрузить правила UFW?' || return $?
     step 'Проверяю и применяю правила IPv4...'
     if has iptables-restore; then iptables-restore --test --noflush < "$staged" || return 1; fi
     original=$(backup_file "$UFW_RULES") || return 1
@@ -1060,7 +1139,6 @@ enable_bbr_cake() (
         fi
     fi
     step 'Изменятся настройки по умолчанию. Активные интерфейсы не перезапускаются.'
-    confirm 'Включить BBR + CAKE и сохранить настройки для следующих загрузок?' || return $?
     # Модули могут быть встроены в ядро. Проверяем результат через sysctl.
     if has modprobe; then
         if [[ $cc != bbr ]]; then modprobe tcp_bbr 2>/dev/null || :; fi
@@ -1175,7 +1253,6 @@ disable_ipv6() (
     fi
     warn 'Отключение удалит IPv6-адреса и маршруты на всех интерфейсах, включая lo.'
     warn 'Продолжайте только через IPv4 или консоль. Проверьте доступность DNS и ноды по IPv4.'
-    confirm 'Отключить IPv6 сейчас и после перезагрузки?' || return $?
     ensure_command sysctl procps || return 1
     # Сохраняем флаги для отката. Сначала all, затем индивидуальные настройки.
     paths=("$IPV6_CONF/all/disable_ipv6")
@@ -1500,6 +1577,17 @@ update_menu_item() {
     esac
 }
 
+auto_update_menu_item() {
+    local label='Автообновление скрипта'
+    case "$(auto_update_state)" in
+        on) menu_item A "$label" 'Включено · ежедневно' 'вкл.' "$green" ;;
+        off|disabled) menu_item A "$label" 'Выключено' 'выкл.' "$dim" ;;
+        conflict) menu_item A "$label" 'Другие файлы systemd' 'конфликт' "$yellow" ;;
+        partial) menu_item A "$label" 'Сбой · A — отключить' 'сбой' "$yellow" ;;
+        *) menu_item A "$label" 'Статус недоступен' '?' ;;
+    esac
+}
+
 bbr_menu_item() {
     local label=${menu_labels[12]} values cc queue
     if ! values=$(bbr_defaults); then
@@ -1531,9 +1619,9 @@ ipv6_menu_item() {
 show_menu() {
     local firewall
     measure_terminal
-    # Резервируем три заголовка, отступ перед управлением скриптом и строку ввода.
-    local spare=$((screen_rows - ${#menu_labels[@]} - 5)) prefix_width
-    if (( screen_cols >= 76 && spare >= 3 )); then
+    # Резервируем три заголовка, переключатель A, отступ и строку ввода.
+    local spare=$((screen_rows - ${#menu_labels[@]} - 6)) prefix_width
+    if (( screen_cols >= 76 && spare >= 2 )); then
         show_logo
         spare=$((spare - 4))
         printf '     %sv%-9s%s' "$yellow" "$VERSION" "$reset"
@@ -1566,13 +1654,14 @@ show_menu() {
     node_install_menu_item
     rotation_menu_item
     if (( spare >= 6 )); then printf '\n'; fi
-    section_title "$yellow" 'ИНСТРУМЕНТЫ И СЕТЬ'
+    if (( spare >= -1 )); then section_title "$yellow" 'ИНСТРУМЕНТЫ И СЕТЬ'; fi
     installation_menu_item 9 multitest
     service_menu_item 10 tblocker
     icmp_menu_item "$firewall"
     bbr_menu_item
     ipv6_menu_item
     printf '\n'
+    auto_update_menu_item
     update_menu_item
     menu_item "$uninstall_item" "${menu_labels[uninstall_item]}"
     if (( spare >= 1 )); then printf '\n'; fi
@@ -1586,7 +1675,7 @@ run_action() {
         printf '\n'
     fi
     case "$1" in
-        1) start_action 'сменить пароль root и показать его один раз' && change_password ;;
+        1) change_password ;;
         2) update_system ;;
         3) edit_ssh ;;
         4) configure_ufw ;;
@@ -1599,9 +1688,10 @@ run_action() {
         11) disable_icmp ;;
         12) enable_bbr_cake ;;
         13) disable_ipv6 ;;
+        A|a|А|а|Ф|ф) toggle_auto_update ;;
         14) update_maicontrol menu ;;
         "$uninstall_item") uninstall_from_menu ;;
-        *) fail "Выберите пункт от 0 до $uninstall_item." ;;
+        *) fail "Выберите пункт от 0 до $uninstall_item или A." ;;
     esac
 }
 
@@ -1610,7 +1700,7 @@ menu_loop() {
     while :; do
         if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[H\033[2J'; fi
         show_menu
-        read_input choice "${green}❯${reset} ${bold}Выберите пункт${reset} ${accent}[0–$uninstall_item]${reset}" || break
+        read_input choice "${green}❯${reset} ${bold}Выберите пункт${reset} ${accent}[0–$uninstall_item, A]${reset}" || break
         case "$choice" in
             0|q|Q) break ;;
             '') continue ;;

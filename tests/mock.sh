@@ -97,6 +97,19 @@ INSTALLER
         if [[ " $* " == *' dist-upgrade '* ]]; then : > "$TEST_AREA/upgrades"; fi ;;
     systemctl)
         case "$*" in
+            'show -p UnitFileState -p ActiveState maicontrol-update.timer')
+                if [[ -s $TEST_AREA/auto-active ]]; then
+                    printf 'UnitFileState=enabled\nActiveState=active\n'
+                else
+                    printf 'UnitFileState=disabled\nActiveState=inactive\n'
+                fi ;;
+            'enable --now maicontrol-update.timer')
+                [[ -s $TEST_AREA/systemd/maicontrol-update.timer && -s $TEST_AREA/systemd/maicontrol-update.service ]] || exit 99
+                echo active > "$TEST_AREA/auto-active" ;;
+            'disable --now maicontrol-update.timer') : > "$TEST_AREA/auto-active" ;;
+            'stop maicontrol-update.service')
+                [[ ! -s $TEST_AREA/auto-active ]] || exit 99
+                : > "$TEST_AREA/auto-running" ;;
             'show -p LoadState -p ActiveState '*)
                 case "${FAKE_SERVICE:-active}" in
                     missing) printf 'LoadState=not-found\nActiveState=inactive\n' ;;
