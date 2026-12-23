@@ -1,0 +1,34 @@
+name: Bash checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Bash syntax
+        run: |
+          bash -n maicontrol.sh
+          bash -n tests/mock.sh
+          bash -n tests/test.sh
+      - name: ShellCheck
+        run: shellcheck -x maicontrol.sh tests/mock.sh tests/test.sh
+      - name: Simulate menu actions
+        run: bash tests/test.sh
+      - name: Verify installation and removal on Ubuntu
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          bash maicontrol.sh --install
+          cmp maicontrol.sh /usr/local/bin/maicontrol
+          maicontrol --version
+          maicontrol --preview
+          maicontrol uninstall
+          test ! -e /usr/local/bin/maicontrol
+          test -s maicontrol.sh
