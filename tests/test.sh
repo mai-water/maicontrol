@@ -16,6 +16,7 @@ trap 'report_failure "$LINENO"' ERR
 unset SSH_CONNECTION FAIL_COMMAND FAKE_UFW STOP_LOGS BUSY_PORT FAIL_STAGED MISSING_LISTENER UFW_REPLY
 BIN_DIR=$TEST_AREA/local
 BACKUP_DIR=$TEST_AREA/backups
+APT_STATE=$TEST_AREA/apt
 WORK=$TEST_AREA/work
 SSH_CONFIG=$TEST_AREA/sshd_config
 UFW_RULES=$TEST_AREA/before.rules
@@ -26,7 +27,7 @@ CALLS=$TEST_AREA/calls
 OUT=$TEST_AREA/output
 mkdir -p "$TEST_AREA/bin" "$WORK"
 export PATH="$TEST_AREA/bin:/usr/bin:/bin"
-for cmd in apt-get systemctl ufw sshd ss iptables-restore docker nano curl openssl chpasswd logrotate crontab; do
+for cmd in apt apt-get systemctl ufw sshd ss iptables-restore docker nano curl openssl chpasswd logrotate crontab; do
     install -m 755 tests/mock.sh "$TEST_AREA/bin/$cmd"
     [[ $(type -P "$cmd") == "$TEST_AREA/bin/$cmd" ]] || exit 1
 done
@@ -194,15 +195,60 @@ if grep -Eq 'abc1234567890ABC|Пароль успешно|Новый парол�
 )
 pass 'Пароль без подтверждения, сбой генератора и отказ chpasswd'
 
+mkdir -p "$APT_STATE/lists" "$APT_STATE/periodic"
+COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+grep -Fq 'Нет списков APT' "$OUT"
+echo data > "$APT_STATE/lists/demo_Packages.lz4"
+touch -d '2 days ago' "$APT_STATE/lists"
+system_menu_item > "$OUT"
+grep -Fq 'Списки APT устарели' "$OUT"
+touch "$APT_STATE/periodic/update-success-stamp"
+system_menu_item > "$OUT"
+grep -Fq 'Система обновлена' "$OUT"
+FAIL_COMMAND='apt list --upgradable' system_menu_item > "$OUT"
+grep -Fq 'Статус APT недоступен' "$OUT"
+echo 'unexpected output' > "$TEST_AREA/upgrades"
+system_menu_item > "$OUT"
+grep -Fq 'Статус APT недоступен' "$OUT"
+cat > "$TEST_AREA/upgrades" <<'PACKAGES'
+curl/stable 8.0 amd64 [upgradable from: 7.0]
+libc6/stable-security 2.40 amd64 [upgradable from: 2.39]
+PACKAGES
+COLUMNS=40 LINES=20 show_menu </dev/null > "$OUT"
+grep -Fq 'Обновить систему · Доступно: 2' "$OUT"
+(
+    TERM=xterm-256color set_palette
+    COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+    grep -Fq "${yellow}Доступно обновлений: 2${reset}" "$OUT"
+)
+if grep -q '^apt-get ' "$CALLS"; then exit 1; fi
+pass 'Статус APT без установки пакетов, устаревшие и пустые списки, ошибки и число обновлений'
+
+touch -d '2 days ago' "$APT_STATE/periodic/update-success-stamp"
 run_action 2 <<< 1 > "$OUT" 2>&1
+check_line "$CALLS" 'apt-get -o APT::Update::Error-Mode=any update'
 check_line "$CALLS" 'apt-get dist-upgrade -y'
 check_line "$CALLS" 'apt-get autoremove -y'
+(
+    TERM=xterm-256color set_palette
+    COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+    grep -Fq "${green}Система обновлена${reset}" "$OUT"
+)
 if grep -q reboot "$CALLS"; then exit 1; fi
 run_action 2 <<< 2 > "$OUT" 2>&1
 check_line "$CALLS" 'systemctl reboot'
-FAIL_COMMAND='apt-get update' reject run_action 2 <<< 2
+FAIL_COMMAND='apt-get -o APT::Update::Error-Mode=any update' reject run_action 2 <<< 2
+COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+grep -Fq 'Ошибка обновления APT' "$OUT"
+[[ $(grep -c 'dist-upgrade' "$CALLS") == 2 ]]
 [[ $(grep -c reboot "$CALLS") == 1 ]]
 pass 'Обновление, выбор перезагрузки и остановка при ошибке'
+
+if [[ $OSTYPE == linux* && -x /usr/bin/apt ]]; then
+    count=$(PATH=/usr/bin:/bin apt_update_count)
+    [[ $count =~ ^[0-9]+$ ]]
+    pass 'Чтение списка обновлений через системный apt без изменения пакетов'
+fi
 
 printf '#Port 22\nPasswordAuthentication no\nMatch User demo\n    AllowTcpForwarding no\n' > "$SSH_CONFIG"
 COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
@@ -376,6 +422,7 @@ pass 'Установка RemnaNode с существующим Docker'
             *) command -v "$1" >/dev/null 2>&1 ;;
         esac
     }
+    if has curl || has docker; then exit 1; fi
     run_action 7 <<< 2 > "$OUT" 2>&1
 )
 check_line "$CALLS" 'apt-get install -y curl'

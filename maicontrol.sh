@@ -3,9 +3,10 @@
 set +x
 set -o pipefail
 
-VERSION=1.3.1
+VERSION=1.3.2
 BIN_DIR=/usr/local/bin
 BACKUP_DIR=/var/backups/maicontrol
+APT_STATE=/var/lib/apt
 SSH_CONFIG=/etc/ssh/sshd_config
 UFW_RULES=/etc/ufw/before.rules
 NODE_DIR=/opt/remnanode
@@ -204,14 +205,20 @@ PASSWORD
     unset password
 }
 
+apt_refresh_time=0
 update_system() {
     step 'Обновляю списки пакетов...'
-    apt-get update || return 1
+    if ! apt-get -o APT::Update::Error-Mode=any update; then
+        apt_refresh_time=-1
+        fail 'Не удалось обновить списки APT. Установка пакетов отменена.'
+        return 1
+    fi
+    apt_refresh_time=${EPOCHSECONDS:-$(date +%s)}
     step 'Устанавливаю обновления системы...'
     apt-get dist-upgrade -y || return 1
     step 'Удаляю ненужные зависимости...'
     apt-get autoremove -y || return 1
-    ok 'Система обновлена.'
+    ok 'Обновление системы завершено.'
     if confirm 'Перезагрузить сервер после обновления?'; then
         step 'Перезагружаю сервер...'
         systemctl reboot
@@ -756,7 +763,7 @@ section_title() {
 
 menu_item() {
     local LC_ALL=C.UTF-8
-    local number=$1 label=$2 hint=${3:-} key=$green note=$dim
+    local number=$1 label=$2 hint=${3:-} key=$green note=${5:-$dim}
     if [[ $number == 0 || $number == 13 ]]; then key=$red; fi
     if [[ $number == 1 ]]; then note=$yellow; fi
     if [[ $number == 3 ]]; then note=$accent; fi
@@ -789,6 +796,44 @@ menu_labels=(
     'Удалить maicontrol'
 )
 
+# В меню читаем только локальные данные. Не запускаем apt-get update при отрисовке.
+apt_update_count() {
+    LC_ALL=C timeout 4s apt list --upgradable 2>/dev/null | awk '
+        /^Listing/ || !NF {next}
+        /^[a-z0-9][a-z0-9+.:-]*\// {count++; next}
+        {bad=1}
+        END {if (bad) exit 1; print count+0}
+    '
+}
+
+system_menu_item() {
+    local label=${menu_labels[2]} lists="$APT_STATE/lists" stamp="$APT_STATE/periodic/update-success-stamp"
+    local index updated now count
+    if (( apt_refresh_time < 0 )); then
+        menu_item 2 "$label" 'Ошибка обновления APT' 'Ошибка APT' "$red"
+        return
+    fi
+    index=$(find "$lists" -maxdepth 1 -type f -name '*_Packages*' -size +0c -print -quit 2>/dev/null) || index=''
+    if [[ -z $index ]]; then
+        menu_item 2 "$label" 'Нет списков APT' 'Нет списков' "$yellow"
+        return
+    fi
+    # Учитываем время обновления списков в этой сессии, даже если файлы не менялись.
+    if [[ ! $stamp -nt $lists ]]; then stamp=$lists; fi
+    updated=$(stat -c %Y "$stamp" 2>/dev/null) || updated=0
+    if (( apt_refresh_time > updated )); then updated=$apt_refresh_time; fi
+    now=${EPOCHSECONDS:-$(date +%s)}
+    if (( now - updated >= 86400 || updated > now )); then
+        menu_item 2 "$label" 'Списки APT устарели' 'Данные старые' "$yellow"
+    elif ! count=$(apt_update_count); then
+        menu_item 2 "$label" 'Статус APT недоступен' 'Нет данных' "$dim"
+    elif (( count > 0 )); then
+        menu_item 2 "$label" "Доступно обновлений: $count" "Доступно: $count" "$yellow"
+    else
+        menu_item 2 "$label" 'Система обновлена' 'Обновлена' "$green"
+    fi
+}
+
 ssh_menu_item() {
     local ports='' session=${SSH_CONNECTION:-} label=${menu_labels[3]} list compact
     session=${session##* }
@@ -817,7 +862,7 @@ show_menu() {
     if (( screen_rows >= 26 )); then printf '\n'; fi
     section_title "$accent" 'СЕРВЕР'
     menu_item 1 "${menu_labels[1]}" 'без подтверждения' 'сразу'
-    menu_item 2 "${menu_labels[2]}" 'APT · очистка пакетов'
+    system_menu_item
     ssh_menu_item
     menu_item 4 "${menu_labels[4]}" 'SSH · HTTP · HTTPS · нода'
     if (( screen_rows >= 28 )); then printf '\n'; fi

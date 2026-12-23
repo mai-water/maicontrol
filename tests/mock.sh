@@ -62,6 +62,12 @@ INSTALLER
         ;;
     docker)
         if [[ $* == 'compose logs -f' && ${STOP_LOGS:-} == yes ]]; then exit 130; fi ;;
-    apt-get|systemctl|logrotate) ;;
+    apt)
+        [[ $* == 'list --upgradable' ]] || exit 99
+        printf 'Listing...\n'
+        if [[ -f $TEST_AREA/upgrades ]]; then cat "$TEST_AREA/upgrades"; fi ;;
+    apt-get)
+        if [[ $* == 'dist-upgrade -y' ]]; then : > "$TEST_AREA/upgrades"; fi ;;
+    systemctl|logrotate) ;;
     *) exit 99 ;;
 esac
