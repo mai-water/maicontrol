@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.3.2
+VERSION=1.3.3
 BIN_DIR=/usr/local/bin
 BACKUP_DIR=/var/backups/maicontrol
 APT_STATE=/var/lib/apt
@@ -262,9 +262,9 @@ ssh_ports() {
 ufw_state() {
     local status
     status=$(LC_ALL=C ufw status) || return 1
-    case "$status" in
-        'Status: active'*)   echo active ;;
-        'Status: inactive'*) echo inactive ;;
+    case "${status%%$'\n'*}" in
+        'Status: active')   echo active ;;
+        'Status: inactive') echo inactive ;;
         *) fail 'Не удалось определить состояние UFW.' ;;
     esac
 }
@@ -856,6 +856,19 @@ ssh_menu_item() {
     fi
 }
 
+ufw_menu_item() {
+    local label=${menu_labels[4]} state
+    if ! has ufw; then
+        menu_item 4 "$label" 'UFW не установлен' 'нет' "$yellow"
+    elif ! state=$(ufw_state 2>/dev/null); then
+        menu_item 4 "$label" 'Статус UFW недоступен' '?' "$dim"
+    elif [[ $state == active ]]; then
+        menu_item 4 "$label" 'UFW включён' 'вкл.' "$green"
+    else
+        menu_item 4 "$label" 'UFW выключен' 'выкл.' "$red"
+    fi
+}
+
 show_menu() {
     measure_terminal
     show_banner
@@ -864,7 +877,7 @@ show_menu() {
     menu_item 1 "${menu_labels[1]}" 'без подтверждения' 'сразу'
     system_menu_item
     ssh_menu_item
-    menu_item 4 "${menu_labels[4]}" 'SSH · HTTP · HTTPS · нода'
+    ufw_menu_item
     if (( screen_rows >= 28 )); then printf '\n'; fi
     section_title "$violet" 'НОДА И ОБСЛУЖИВАНИЕ'
     menu_item 5 "${menu_labels[5]}" 'с обновлением или без'

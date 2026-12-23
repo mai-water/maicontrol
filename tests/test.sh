@@ -362,6 +362,32 @@ if [[ $OSTYPE == linux* && -x /usr/sbin/sshd ]] && has ssh-keygen; then
     fi
 fi
 
+(
+    export LC_ALL=C.UTF-8
+    COLUMNS=80 LINES=24 FAKE_UFW=inactive show_menu </dev/null > "$OUT"
+    grep -Eq '4\)  Настроить и включить UFW +UFW выключен$' "$OUT"
+    COLUMNS=80 LINES=24 FAKE_UFW=$'active\n\nExample rule' show_menu </dev/null > "$OUT"
+    grep -Eq '4\)  Настроить и включить UFW +UFW включён$' "$OUT"
+    if grep -Fq 'Example rule' "$OUT"; then exit 1; fi
+    PATH="$TEST_AREA/missing" ufw_menu_item > "$OUT"
+    grep -Fq 'UFW не установлен' "$OUT"
+    FAIL_COMMAND='ufw status' ufw_menu_item > "$OUT" 2>&1
+    grep -Fq 'Статус UFW недоступен' "$OUT"
+    FAKE_UFW='active-unknown' ufw_menu_item > "$OUT" 2>&1
+    [[ $(wc -l < "$OUT") == 1 ]]
+    grep -Fq 'Статус UFW недоступен' "$OUT"
+    COLUMNS=40 LINES=20 FAKE_UFW=inactive show_menu </dev/null > "$OUT"
+    grep -Fq 'Настроить и включить UFW · выкл.' "$OUT"
+    [[ $(wc -L < "$OUT") -lt 40 ]]
+    TERM=xterm-256color set_palette
+    FAKE_UFW=active ufw_menu_item > "$OUT"
+    grep -Fq "${green}· вкл.${reset}" "$OUT"
+    FAKE_UFW=inactive ufw_menu_item > "$OUT"
+    grep -Fq "${red}· выкл.${reset}" "$OUT"
+)
+if grep '^ufw ' "$CALLS" | grep -vx 'ufw status'; then exit 1; fi
+pass 'Статус UFW в меню, смена состояния, отсутствие команды и ошибки проверки без изменения правил'
+
 valid_port 1 && valid_port 65535
 for value in 0 65536 08 -3 1x '22;exit' ''; do reject valid_port "$value"; done
 valid_panel_ipv4 192.0.2.45
