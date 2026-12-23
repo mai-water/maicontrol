@@ -17,6 +17,7 @@ unset SSH_CONNECTION FAIL_COMMAND FAKE_UFW STOP_LOGS BUSY_PORT FAIL_STAGED MISSI
 unset SSH_CLIENT IGNORE_IFACE
 BIN_DIR=$TEST_AREA/local
 BACKUP_DIR=$TEST_AREA/backups
+STATE_DIR=$TEST_AREA/state
 APT_STATE=$TEST_AREA/apt
 WORK=$TEST_AREA/work
 SSH_CONFIG=$TEST_AREA/sshd_config
@@ -63,7 +64,7 @@ check_cancel() (
         menu_loop > "$OUT" 2>&1
         read -r end
     } <<< "$1"$'\n'"${2-0}"$'\n0\nend'
-    [[ $end == end && $(grep -Fc 'Выберите пункт [0–14]' "$OUT") == 2 ]]
+    [[ $end == end && $(grep -Fc 'Выберите пункт [0–14]: ' "$OUT") == 2 ]]
     grep -Fq '0 — отмена' "$OUT"
     if grep -Eq 'Вернуться в меню|Действие не завершено|Нужен номер порта' "$OUT"; then exit 1; fi
 )
@@ -120,7 +121,7 @@ check_menu_tail() {
         grep -Fq "${green}13)${reset}  Отключить IPv6" "$OUT"
         grep -Fq "${red}14)${reset}  Удалить maicontrol" "$OUT"
         return_prompt <<< '' > "$OUT" 2>&1
-        grep -Fq "${green}❯  ${bold}${accent}Вернуться в меню — Enter...${reset}" "$OUT"
+        [[ $(tail -n 1 "$OUT") == "  ${green}❯  ${bold}${accent}Вернуться в меню — Enter${reset}: " ]]
         if grep -Eq '(\[|;)(4[0-9]|10[0-7])(;|m)' "$OUT"; then exit 1; fi
         [[ $(read_port 'Порт' 2222 <<< '' 2>/dev/null) == 2222 ]]
         [[ $(read_port 'Введите новый порт' 2222 <<< '' 2>"$OUT") == 2222 ]]
@@ -128,6 +129,21 @@ check_menu_tail() {
     done
 )
 pass 'Меню 80×24 и 40×20, подсветка Enter и чистый вывод без ANSI'
+
+menu_loop <<< 0 > "$OUT" 2>&1
+[[ $(tail -n 1 "$OUT") == '  ❯ Выберите пункт [0–14]: ' ]]
+reject run_action 1 <<< 0
+[[ $(tail -n 1 "$OUT") == '  Ваш выбор: ' ]]
+for item in 2 5; do
+    reject run_action "$item" <<< 0
+    [[ $(tail -n 1 "$OUT") == '  Выберите режим: ' ]]
+done
+reject run_action 6 <<< 0
+[[ $(tail -n 1 "$OUT") == '  Выберите действие: ' ]]
+reject run_action 14 <<< $'9\n0'
+[[ $(tail -n 1 "$OUT") == '  Ваш ответ: ' ]]
+[[ $(grep -Fc 'Ваш ответ: ' "$OUT") == 2 ]]
+pass 'Двоеточие и пробел перед вводом в меню, подменю и при повторном подтверждении'
 
 printf 'Port 22\n' > "$SSH_CONFIG"
 for item in 1 2 4 5 6 10 14; do check_cancel "$item"; done
@@ -228,7 +244,7 @@ main "$@"
 UPDATE
 mkdir "$TEST_AREA/restart"
 (WORK="$TEST_AREA/restart" menu_loop <<< $'12\n2\n\n') > "$OUT" 2>&1
-grep -Fq 'Вернуться в меню — Enter...' "$OUT"
+grep -Fq 'Вернуться в меню — Enter: ' "$OUT"
 grep -Fq 'Новое меню 1.11.0' "$OUT"
 [[ ! -e $TEST_AREA/restart ]]
 cmp "$installed" "$remote"
@@ -242,12 +258,12 @@ cmp "$installed" "$remote"
 mkdir -p "$TEST_AREA/blocked-delete/maicontrol"
 BIN_DIR="$TEST_AREA/blocked-delete" menu_loop <<< $'14\n2\n\n0' > "$OUT" 2>&1
 grep -Fq 'Действие не завершено' "$OUT"
-grep -Fq 'Вернуться в меню — Enter...' "$OUT"
+grep -Fq 'Вернуться в меню — Enter: ' "$OUT"
 menu_loop <<< $'14\n2\n\n0' > "$OUT" 2>&1
 grep -Fq '14  /  Удалить maicontrol' "$OUT"
 grep -Fq 'maicontrol удалён' "$OUT"
 if grep -Fq 'Вернуться в меню' "$OUT"; then exit 1; fi
-[[ $(grep -Fc 'Выберите пункт [0–14]' "$OUT") == 1 ]]
+[[ $(grep -Fc 'Выберите пункт [0–14]: ' "$OUT") == 1 ]]
 [[ ! -e $installed && -s ./maicontrol.sh ]]
 check_line "$BIN_DIR/keep" 'keep'
 pass 'Пункт 14, отмена через Enter и 1, ошибка удаления и выход после подтверждения'
@@ -522,6 +538,7 @@ done
 reject run_action 4 <<< $'\n3000\nany'
 if grep -q '^ufw ' "$CALLS"; then exit 1; fi
 pass 'Проверка IP панели и отмена при отсутствии корректного адреса'
+[[ ! -e $STATE_DIR/remnanode-port ]]
 SSH_CONNECTION='192.0.2.1 40000 192.0.2.2 22' run_action 4 \
     <<< $'\n-1\n443\n2222\n3000\n0.0.0.0/0\n192.0.2.45\n2' > "$OUT" 2>&1
 if grep -Fq 'Проверить правила?' "$OUT"; then exit 1; fi
@@ -539,9 +556,42 @@ ufw --force enable
 ufw status numbered
 RULES
 diff -u "$WORK/expected" "$WORK/actual"
+[[ $(<"$STATE_DIR/remnanode-port") == 3000 ]]
 FAIL_COMMAND='ufw allow 2222/tcp' reject run_action 4 <<< $'\n3000\n192.0.2.45\n2'
 [[ $(grep -c 'ufw --force enable' "$CALLS") == 1 ]]
 pass 'Валидация портов, правила UFW, порядок включения и защита SSH'
+
+check_cancel 4 $'\n5554\n192.0.2.1\n0'
+FAIL_COMMAND='ufw --force enable' reject run_action 4 <<< $'\n5554\n192.0.2.1\n2'
+[[ $(saved_node_port) == 3000 ]]
+run_action 4 <<< $'\n5554\n192.0.2.1\n2' > "$OUT" 2>&1
+[[ $(<"$STATE_DIR/remnanode-port") == 5554 ]]
+COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+grep -Eq '7\)  Установить RemnaNode +Порт из UFW: 5554$' "$OUT"
+COLUMNS=40 LINES=20 show_menu </dev/null > "$OUT"
+grep -Fq 'Установить RemnaNode · 5554' "$OUT"
+[[ $(wc -L < "$OUT") -lt 40 ]]
+pass 'Порт ноды сохраняется только после успешного включения UFW и виден рядом с пунктом 7'
+
+check_legacy_port() {
+    local STATE_DIR="$TEST_AREA/legacy-state" SSH_CONFIG="$TEST_AREA/legacy-sshd"
+    local rules=$'active\n77/tcp ALLOW 192.0.2.1\n80/tcp ALLOW Anywhere\n443/tcp ALLOW 192.0.2.1\n25/tcp DENY OUT Anywhere\n5554/tcp ALLOW 192.0.2.1'
+    echo 'Port 77' > "$SSH_CONFIG"
+    FAKE_UFW="$rules" show_node_port > "$OUT" 2>&1
+    grep -Fq 'Возможный порт RemnaNode по правилам UFW: 5554/TCP' "$OUT"
+    if grep -Fq '192.0.2.1' "$OUT"; then exit 1; fi
+    FAKE_UFW="$rules"$'\n8080/tcp ALLOW IN 192.0.2.2' reject possible_node_port
+    FAKE_UFW=inactive reject possible_node_port
+    FAIL_COMMAND='ufw status' reject possible_node_port
+    [[ ! -e $STATE_DIR ]]
+    mkdir "$STATE_DIR"
+    printf '5554\nbad\n' > "$STATE_DIR/remnanode-port"
+    reject saved_node_port
+    FAKE_UFW=inactive show_node_port > "$OUT" 2>&1
+    grep -Fq 'Порт RemnaNode неизвестен' "$OUT"
+}
+check_legacy_port
+pass 'Старые правила UFW, неизвестный порт, несколько вариантов и повреждённый файл'
 
 run_action 6 <<< 3 > "$OUT" 2>&1
 [[ $(grep -Fc '0 — отмена' "$OUT") == 1 ]]
@@ -562,12 +612,14 @@ check_line "$TEST_AREA/installed-cron" '0 3 * * 3 /usr/bin/backup'
 pass 'Пустой crontab, повтор, отключение ребута, чужие задания и ошибка чтения'
 
 run_action 7 </dev/null > "$OUT" 2>&1
+grep -Fq 'Порт RemnaNode для панели Remnawave (пункт 4): 5554/TCP' "$OUT"
 if grep -Fq '0 — отмена' "$OUT"; then exit 1; fi
 check_line "$CALLS" 'docker compose config -q'
 check_line "$CALLS" 'docker compose up -d'
 check_line "$CALLS" 'docker compose logs -f -t'
 pass 'Установка RemnaNode с существующим Docker'
 check_cancel 7
+grep -Fq 'Порт RemnaNode для панели Remnawave (пункт 4): 5554/TCP' "$OUT"
 [[ ! -s $CALLS ]]
 
 (
@@ -618,6 +670,7 @@ check_line "$ROTATE_CONFIG" '    size 50M'
 check_line "$ROTATE_CONFIG" '    rotate 5'
 [[ -s $LOG_ROOT/remnanode/demo.log.gz ]]
 check_cancel 8 $'\n2\n0'
+grep -Fq 'Для обнуления введите CLEAR /var/log: ' "$OUT"
 [[ ! -e $LOG_ROOT/remnanode/demo.log.gz && -s $LOG_ROOT/service.log ]]
 echo demo > "$LOG_ROOT/remnanode/demo.log.gz"
 run_action 8 <<< $'\n2\n' > "$OUT" 2>&1
@@ -725,8 +778,8 @@ grep -Fq 'IPv6 выключен' "$OUT"
 pass 'Отключение IPv6 по IPv4, автозагрузка, повторный запуск и применение сохранённых параметров'
 
 menu_loop <<< $'1\n\n\n2\n\n\n42\n\n0' > "$OUT" 2>&1
-[[ $(grep -Fc 'Вернуться в меню — Enter...' "$OUT") == 3 ]]
-[[ $(grep -Fc 'Выберите пункт [0–14]' "$OUT") == 4 ]]
+[[ $(grep -Fc 'Вернуться в меню — Enter: ' "$OUT") == 3 ]]
+[[ $(grep -Fc 'Выберите пункт [0–14]: ' "$OUT") == 4 ]]
 grep -Fq '1  /  Сменить пароль root' "$OUT"
 grep -Fq '2  /  Обновить систему' "$OUT"
 grep -Fq 'Обновляю списки пакетов...' "$OUT"

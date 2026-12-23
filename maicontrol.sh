@@ -3,11 +3,12 @@
 set +x
 set -o pipefail
 
-VERSION=1.5.6
+VERSION=1.6.0
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
 BACKUP_DIR=/var/backups/maicontrol
+STATE_DIR=/var/lib/maicontrol
 APT_STATE=/var/lib/apt
 SSH_CONFIG=/etc/ssh/sshd_config
 UFW_RULES=/etc/ufw/before.rules
@@ -43,16 +44,17 @@ warn() { printf '  %s!  %s%s\n' "$yellow" "$*" "$reset" >&2; }
 fail() { printf '  %s×  %s%s\n' "$red" "$*" "$reset" >&2; return 1; }
 has()  { command -v "$1" >/dev/null 2>&1; }
 
-read_action() {
-    IFS= read -r "$1" || return "$CANCELLED"
+# Во всех полях курсор стоит сразу после двоеточия и пробела.
+read_input() {
+    printf '  %s: ' "$2" >&2
+    IFS= read -r "$1"
+}
+
+ask_field() {
+    read_input "$1" "$2" || return "$CANCELLED"
     case "${!1}" in
         0|q|Q) return "$CANCELLED" ;;
     esac
-}
-
-ask_action() {
-    printf '  %s❯%s %s  %s0 — отмена%s  ' "$green" "$reset" "$2" "$violet" "$reset" >&2
-    read_action "$1"
 }
 
 field_hint() {
@@ -61,15 +63,11 @@ field_hint() {
     printf '%s0 — отмена%s\n' "$violet" "$reset" >&2
 }
 
-ask_field() {
-    printf '  %s: ' "$2" >&2
-    read_action "$1"
-}
-
 start_action() {
     local reply
+    field_hint "Enter — $1"
     while :; do
-        ask_action reply "${accent}Enter — $1${reset}" || return $?
+        ask_field reply 'Ваш выбор' || return $?
         [[ -z $reply ]] && return 0
         warn 'Нажмите Enter для запуска или введите 0 для отмены.'
     done
@@ -77,16 +75,17 @@ start_action() {
 
 return_prompt() {
     local reply
-    printf '\n  %s❯  %s%sВернуться в меню — Enter...%s ' "$green" "$bold" "$accent" "$reset" >&2
-    IFS= read -r reply
+    printf '\n' >&2
+    read_input reply "${green}❯  ${bold}${accent}Вернуться в меню — Enter${reset}"
 }
 
 # Отказ сразу возвращает в меню без дополнительного Enter.
 confirm() {
     local reply
     printf '  %s\n' "$1" >&2
+    field_hint "${red}1 — нет${reset}  ${green}2 — да"
     while :; do
-        ask_action reply "${red}1 — нет${reset}  ${green}2 — да${reset}" || return $?
+        ask_field reply 'Ваш ответ' || return $?
         case "$reply" in
             2) return 0 ;;
             1|'') return "$CANCELLED" ;;
@@ -246,8 +245,9 @@ update_system() {
     if [[ -n ${NO_COLOR:-} || ${TERM:-} == dumb ]]; then progress=0; fi
     menu_item 1 'Обновить без перезагрузки'
     menu_item 2 'Обновить и сразу перезагрузить сервер'
+    field_hint 'Enter — без перезагрузки'
     while :; do
-        ask_action mode 'Выберите режим (Enter — 1)' || return $?
+        ask_field mode 'Выберите режим' || return $?
         case "$mode" in
             1|2|'') break ;;
             *) warn 'Введите 1, 2 или 0.' ;;
@@ -457,6 +457,64 @@ edit_ssh() {
     return 1
 }
 
+# Храним только номер из последней успешной настройки. Адрес панели здесь не нужен.
+remember_node_port() (
+    local tmp
+    valid_port "$1" || return 1
+    umask 077
+    mkdir -p -- "$STATE_DIR" || return 1
+    tmp=$(mktemp "$STATE_DIR/.remnanode-port.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$1" > "$tmp" || ! mv -fT -- "$tmp" "$STATE_DIR/remnanode-port"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+)
+
+saved_node_port() {
+    local file="$STATE_DIR/remnanode-port" port
+    [[ -f $file && ! -L $file && -r $file ]] || return 1
+    port=$(<"$file") || return 1
+    valid_port "$port" || return 1
+    printf '%s\n' "$port"
+}
+
+# В старых версиях правило ноды не имело метки. Даже единственное совпадение
+# может принадлежать другой службе, поэтому показываем его только как подсказку.
+possible_node_port() {
+    local rules line port ip found='' ssh='' session=${SSH_CONNECTION:-}
+    local rule='^[[:space:]]*([0-9]+)/tcp[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+([0-9.]+)(/32)?[[:space:]]*$'
+    has ufw || return 1
+    rules=$(LC_ALL=C ufw status 2>/dev/null) || return 1
+    [[ ${rules%%$'\n'*} == 'Status: active' ]] || return 1
+    if [[ -r $SSH_CONFIG ]] && has sshd; then
+        ssh=$(ssh_ports "$SSH_CONFIG" 2>/dev/null) || ssh=''
+    fi
+    while IFS= read -r line; do
+        [[ $line =~ $rule ]] || continue
+        port=${BASH_REMATCH[1]} ip=${BASH_REMATCH[3]}
+        valid_port "$port" || continue
+        valid_panel_ipv4 "$ip" || continue
+        case "$port" in 22|80|443|"${session##* }") continue ;; esac
+        [[ $'\n'$ssh$'\n' != *$'\n'"$port"$'\n'* ]] || continue
+        [[ -z $found || $found == "$port" ]] || return 1
+        found=$port
+    done <<< "$rules"
+    [[ -n $found ]] || return 1
+    printf '%s\n' "$found"
+}
+
+show_node_port() {
+    local port
+    if port=$(saved_node_port); then
+        printf '  %sПорт RemnaNode для панели Remnawave (пункт 4): %s%s%s/TCP%s\n' \
+            "$accent" "$bold" "$green" "$port" "$reset"
+    elif port=$(possible_node_port); then
+        warn "Возможный порт RemnaNode по правилам UFW: $port/TCP. Сверьте с панелью."
+    else
+        step 'Порт RemnaNode неизвестен. Сверьте его с панелью Remnawave.'
+    fi
+}
+
 configure_ufw() {
     local detected='' current='' ssh_port node_port port panel_ip
     local -a allowed
@@ -503,6 +561,7 @@ configure_ufw() {
     step 'Включаю UFW...'
     ufw --force enable || return 1
     ok 'Правила добавлены, UFW включён.'
+    remember_node_port "$node_port" || warn "Не удалось запомнить порт RemnaNode $node_port для пункта 7."
     ufw status numbered || warn 'Не удалось вывести список правил. Проверьте его командой ufw status numbered.'
 }
 
@@ -527,7 +586,8 @@ restart_node() (
     local choice
     menu_item 1 'Обычный перезапуск'
     menu_item 2 'Перезапуск с pull и просмотром логов'
-    ask_action choice 'Выберите режим' || return $?
+    field_hint
+    ask_field choice 'Выберите режим' || return $?
     case "$choice" in
         '') return "$CANCELLED" ;;
         1|2) ;;
@@ -586,7 +646,8 @@ configure_cron() {
     menu_item 1 'Только обновления, убрать еженедельную перезагрузку'
     menu_item 2 'Показать crontab root'
     menu_item 3 'Обновления и перезагрузка по вторникам в 03:15'
-    ask_action choice 'Выберите действие' || return $?
+    field_hint
+    ask_field choice 'Выберите действие' || return $?
     case "$choice" in
         '') return "$CANCELLED" ;;
         2) step 'Читаю расписание root...'; crontab -l; return $? ;;
@@ -601,6 +662,7 @@ configure_cron() {
 }
 
 install_node() (
+    show_node_port
     step 'Проверяю зависимости RemnaNode...'
     if [[ -f $NODE_DIR/docker-compose.yml ]]; then
         start_action 'открыть существующий файл ноды и применить его' || return $?
@@ -663,7 +725,8 @@ clean_logs() {
     warn 'Отдельное действие: обнуление ВСЕХ обычных файлов в /var/log.'
     warn 'Это необратимо. Будут потеряны системные журналы, включая историю входов.'
     warn 'Могут повредиться бинарные журналы и архивы других служб.'
-    ask_action reply 'Для обнуления введите CLEAR /var/log, Enter — пропустить' || return $?
+    field_hint 'Enter — пропустить'
+    ask_field reply 'Для обнуления введите CLEAR /var/log' || return $?
     if [[ $reply == 'CLEAR /var/log' ]]; then
         # Не переходим на другие ФС, не обрабатываем ссылки или файлы с несколькими именами.
         find "$LOG_ROOT" -xdev -type f -links 1 -exec truncate -c -s 0 -- {} + || return 1
@@ -1064,6 +1127,7 @@ ipv6_menu_item() {
 }
 
 show_menu() {
+    local node_port
     measure_terminal
     # Резервируем три заголовка, отступ перед удалением и строку ввода.
     local spare=$((screen_rows - ${#menu_labels[@]} - 5)) prefix_width
@@ -1096,7 +1160,11 @@ show_menu() {
     section_title "$violet" 'НОДА И ОБСЛУЖИВАНИЕ'
     menu_item 5 "${menu_labels[5]}" 'с обновлением или без'
     menu_item 6 "${menu_labels[6]}" 'cron · по средам в 03:00'
-    menu_item 7 "${menu_labels[7]}" 'Docker Compose'
+    if node_port=$(saved_node_port); then
+        menu_item 7 "${menu_labels[7]}" "Порт из UFW: $node_port" "$node_port" "$accent"
+    else
+        menu_item 7 "${menu_labels[7]}" 'Docker Compose'
+    fi
     menu_item 8 "${menu_labels[8]}" 'logrotate · очистка'
     if (( spare >= 6 )); then printf '\n'; fi
     section_title "$yellow" 'ИНСТРУМЕНТЫ И СЕТЬ'
@@ -1141,9 +1209,7 @@ menu_loop() {
     while :; do
         if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[H\033[2J'; fi
         show_menu
-        printf '  %s❯%s %sВыберите пункт%s %s[0–%s]%s  ' \
-            "$green" "$reset" "$bold" "$reset" "$accent" "$uninstall_item" "$reset" >&2
-        IFS= read -r choice || break
+        read_input choice "${green}❯${reset} ${bold}Выберите пункт${reset} ${accent}[0–$uninstall_item]${reset}" || break
         case "$choice" in
             0|q|Q) break ;;
             '') continue ;;
