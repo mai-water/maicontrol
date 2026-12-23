@@ -73,9 +73,9 @@ pass 'Установка, предпросмотр и проверка аргу�
     [[ $(wc -l < "$OUT") -lt 20 && $(wc -L < "$OUT") -lt 40 ]]
     for mode in xterm xterm-256color; do
         TERM=$mode set_palette
-        [[ -n $highlight && $highlight != "$accent" ]]
         return_prompt <<< '' > "$OUT" 2>&1
-        grep -Fq "${highlight} Вернуться в меню — Enter... ${reset}" "$OUT"
+        grep -Fq "${green}❯  ${bold}${accent}Вернуться в меню — Enter...${reset}" "$OUT"
+        if grep -Eq '(\[|;)(4[0-9]|10[0-7])(;|m)' "$OUT"; then exit 1; fi
         [[ $(read_port 'Порт' 2222 <<< '' 2>/dev/null) == 2222 ]]
     done
 )
@@ -178,14 +178,20 @@ pass 'Удаление только команды maicontrol и повторн�
 
 run_action 1 </dev/null > "$OUT" 2>&1
 check_line "$OUT" 'Пароль успешно изменен!'
-check_line "$OUT" 'abc1234567890ABC'
+check_line "$OUT" '  ┃  Новый пароль: abc1234567890ABC'
 [[ $(grep -c 'abc1234567890ABC' "$OUT") == 1 ]]
 if grep -Fq '2 — да' "$OUT"; then exit 1; fi
 check_line "$TEST_AREA/password" 'root:abc1234567890ABC'
 FAIL_COMMAND='openssl rand -base64 24' reject run_action 1 </dev/null
 [[ $(grep -c '^chpasswd ' "$CALLS") == 1 ]]
 FAIL_COMMAND='chpasswd ' reject run_action 1 </dev/null
-if grep -Eq 'abc1234567890ABC|Пароль успешно' "$OUT"; then exit 1; fi
+if grep -Eq 'abc1234567890ABC|Пароль успешно|Новый пароль:' "$OUT"; then exit 1; fi
+(
+    TERM=xterm-256color set_palette
+    run_action 1 </dev/null > "$OUT" 2>&1
+    grep -Fq "${accent}Новый пароль:${reset} ${bold}abc1234567890ABC${reset}" "$OUT"
+    [[ $(grep -Fc 'abc1234567890ABC' "$OUT") == 1 ]]
+)
 pass 'Пароль без подтверждения, сбой генератора и отказ chpasswd'
 
 run_action 2 <<< 1 > "$OUT" 2>&1
@@ -199,6 +205,14 @@ FAIL_COMMAND='apt-get update' reject run_action 2 <<< 2
 pass 'Обновление, выбор перезагрузки и остановка при ошибке'
 
 printf '#Port 22\nPasswordAuthentication no\nMatch User demo\n    AllowTcpForwarding no\n' > "$SSH_CONFIG"
+COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+grep -Eq '3\)  Изменить порт SSH +Текущий порт: 22$' "$OUT"
+FAIL_COMMAND="sshd -T -f $SSH_CONFIG" SSH_CONNECTION='a 1234 b 4022' ssh_menu_item > "$OUT"
+grep -Fq 'Порт сессии: 4022' "$OUT"
+FAIL_COMMAND="sshd -T -f $SSH_CONFIG" ssh_menu_item > "$OUT"
+grep -Fq 'Порт не определён' "$OUT"
+pass 'Порт SSH в меню, резервный вывод порта сессии и недоступная конфигурация'
+
 cp "$SSH_CONFIG" "$WORK/original-ssh"
 run_action 3 <<< '' > "$OUT" 2>&1
 run_action 3 <<< 22 > "$OUT" 2>&1
@@ -236,6 +250,10 @@ check_line "$CALLS" 'ufw allow 2222/tcp'
 check_line "$CALLS" 'systemctl restart ssh.socket'
 check_line "$CALLS" 'systemctl restart ssh'
 check_line "$CALLS" 'ss -H -ltnp sport = :2222'
+SSH_CONNECTION='a 1234 b 22' COLUMNS=80 show_menu </dev/null > "$OUT"
+grep -Fq 'Текущий порт: 2222' "$OUT"
+COLUMNS=40 LINES=20 show_menu </dev/null > "$OUT"
+grep -Fq 'Изменить порт SSH · 2222' "$OUT"
 pass 'Смена порта одним вводом, сохранение Match, UFW и ssh.socket'
 
 printf '  pOrT 2222 # note\nPermitRootLogin no\n' > "$SSH_CONFIG"
@@ -248,6 +266,8 @@ check_line "$CALLS" 'systemctl restart ssh'
 pass 'Замена существующей директивы, повтор ввода, неактивный UFW и ssh.service'
 
 printf 'Port 22\nPort 2200\n' > "$SSH_CONFIG"
+COLUMNS=80 show_menu </dev/null > "$OUT"
+grep -Fq 'Порты: 22, 2200' "$OUT"
 reject run_action 3 <<< 2222
 check_line "$SSH_CONFIG" 'Port 2200'
 printf 'Port 22\nListenAddress 127.0.0.1:22\n' > "$SSH_CONFIG"

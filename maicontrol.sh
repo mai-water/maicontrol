@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.3.0
+VERSION=1.3.1
 BIN_DIR=/usr/local/bin
 BACKUP_DIR=/var/backups/maicontrol
 SSH_CONFIG=/etc/ssh/sshd_config
@@ -16,18 +16,16 @@ MULTITEST_URL=https://raw.githubusercontent.com/saveksme/multitest/master/multit
 TBLOCKER_URL=https://git.new/install
 DOCKER_URL=https://get.docker.com/
 
-accent='' green='' yellow='' red='' violet='' dim='' bold='' highlight='' reset=''
+accent='' green='' yellow='' red='' violet='' dim='' bold='' reset=''
 set_palette() {
     bold=$'\e[1m' reset=$'\e[0m'
     case "${TERM:-}" in
         *256color*|*direct*)
             accent=$'\e[38;5;81m' green=$'\e[38;5;86m' yellow=$'\e[38;5;221m'
-            violet=$'\e[38;5;141m' red=$'\e[38;5;203m' dim=$'\e[38;5;103m'
-            highlight=$'\e[1;38;5;17;48;5;221m' ;;
+            violet=$'\e[38;5;141m' red=$'\e[38;5;203m' dim=$'\e[38;5;103m' ;;
         *)
             accent=$'\e[96m' green=$'\e[92m' yellow=$'\e[93m'
-            violet=$'\e[95m' red=$'\e[91m' dim=$'\e[90m'
-            highlight=$'\e[1;30;43m' ;;
+            violet=$'\e[95m' red=$'\e[91m' dim=$'\e[90m' ;;
     esac
 }
 if [[ -t 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then set_palette; fi
@@ -46,7 +44,7 @@ ask() {
 
 return_prompt() {
     local reply
-    printf '\n  %s Вернуться в меню — Enter... %s ' "$highlight" "$reset" >&2
+    printf '\n  %s❯  %s%sВернуться в меню — Enter...%s ' "$green" "$bold" "$accent" "$reset" >&2
     IFS= read -r reply
 }
 
@@ -202,7 +200,7 @@ PASS=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c16); echo "root:$PA
 PASSWORD
     ) || return 1
     ok 'Пароль успешно изменен!'
-    printf '%s%s%s\n' "$bold" "$password" "$reset"
+    printf '\n  %s┃  %sНовый пароль:%s %s%s%s\n' "$violet" "$accent" "$reset" "$bold" "$password" "$reset"
     unset password
 }
 
@@ -761,12 +759,13 @@ menu_item() {
     local number=$1 label=$2 hint=${3:-} key=$green note=$dim
     if [[ $number == 0 || $number == 13 ]]; then key=$red; fi
     if [[ $number == 1 ]]; then note=$yellow; fi
+    if [[ $number == 3 ]]; then note=$accent; fi
     printf '  %s%2s)%s  %s' "$key" "$number" "$reset" "$label"
     if [[ -n $hint ]]; then
         if (( screen_cols >= 68 && ${#label} < 32 )); then
             printf '%*s%s%s%s' "$((32 - ${#label}))" '' "$note" "$hint" "$reset"
-        elif [[ $number == 1 ]]; then
-            printf ' %s· сразу%s' "$note" "$reset"
+        elif [[ -n ${4:-} ]]; then
+            printf ' %s· %s%s' "$note" "$4" "$reset"
         fi
     fi
     printf '\n'
@@ -790,14 +789,36 @@ menu_labels=(
     'Удалить maicontrol'
 )
 
+ssh_menu_item() {
+    local ports='' session=${SSH_CONNECTION:-} label=${menu_labels[3]} list compact
+    session=${session##* }
+    # После смены порта старая SSH-сессия всё ещё указывает на прежний порт.
+    if [[ -r $SSH_CONFIG ]] && has sshd; then
+        ports=$(ssh_ports "$SSH_CONFIG" 2>/dev/null) || ports=''
+    fi
+    if valid_port "$ports"; then
+        menu_item 3 "$label" "Текущий порт: $ports" "$ports"
+    elif [[ $ports == *$'\n'* ]]; then
+        list=${ports//$'\n'/, }
+        compact=$list
+        if (( ${#list} > 12 )); then compact="${ports%%$'\n'*}, …"; fi
+        if (( ${#list} > 20 )); then list="${ports%%$'\n'*} и другие"; fi
+        menu_item 3 "$label" "Порты: $list" "$compact"
+    elif valid_port "$session"; then
+        menu_item 3 "$label" "Порт сессии: $session" "сессия $session"
+    else
+        menu_item 3 "$label" 'Порт не определён' '?'
+    fi
+}
+
 show_menu() {
     measure_terminal
     show_banner
     if (( screen_rows >= 26 )); then printf '\n'; fi
     section_title "$accent" 'СЕРВЕР'
-    menu_item 1 "${menu_labels[1]}" 'без подтверждения'
+    menu_item 1 "${menu_labels[1]}" 'без подтверждения' 'сразу'
     menu_item 2 "${menu_labels[2]}" 'APT · очистка пакетов'
-    menu_item 3 "${menu_labels[3]}" 'введите только новый порт'
+    ssh_menu_item
     menu_item 4 "${menu_labels[4]}" 'SSH · HTTP · HTTPS · нода'
     if (( screen_rows >= 28 )); then printf '\n'; fi
     section_title "$violet" 'НОДА И ОБСЛУЖИВАНИЕ'
