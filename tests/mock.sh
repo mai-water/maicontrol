@@ -13,7 +13,7 @@ case "$cmd" in
         echo "root ${FAKE_PASSWD:-P} 01/01/2020 0 99999 7 -1" ;;
     chpasswd) cat > "$TEST_AREA/password" ;;
     nano)
-        [[ $1 == docker-compose.yml ]] || exit 1
+        [[ $1 =~ ^(docker-)?compose\.ya?ml$ ]] || exit 1
         echo 'services: {}' > "$1" ;;
     sshd)
         conf="$TEST_AREA/sshd_config"
@@ -84,6 +84,9 @@ echo "mock installer" >> "$TEST_AREA/calls"
 INSTALLER
         ;;
     docker)
+        if [[ $1 == compose && $2 != version && -n ${EXPECT_COMPOSE_FILE:-} ]]; then
+            [[ ${COMPOSE_FILE:-} == "$EXPECT_COMPOSE_FILE" && -f $COMPOSE_FILE ]] || exit 99
+        fi
         if [[ $1 == --host ]]; then
             [[ $2 == unix:///var/run/docker.sock && $3 == ps ]] || exit 99
             echo "${FAKE_DOCKER-running}"

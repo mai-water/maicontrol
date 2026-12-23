@@ -15,7 +15,7 @@ report_failure() {
 trap 'report_failure "$LINENO"' ERR
 unset SSH_CONNECTION FAIL_COMMAND FAKE_UFW STOP_LOGS BUSY_PORT FAIL_STAGED MISSING_LISTENER UFW_REPLY
 unset SSH_CLIENT IGNORE_IFACE
-unset FAKE_DOCKER FAKE_SERVICE FAKE_PASSWD IGNORE_BBR
+unset FAKE_DOCKER FAKE_SERVICE FAKE_PASSWD IGNORE_BBR EXPECT_COMPOSE_FILE
 BIN_DIR=$TEST_AREA/local
 BACKUP_DIR=$TEST_AREA/backups
 STATE_DIR=$TEST_AREA/state
@@ -258,6 +258,20 @@ grep -Fq 'Новое меню 1.11.0' "$OUT"
 cmp "$installed" "$remote"
 pass 'Установка из пункта 14 и открытие новой версии по Enter'
 
+mkdir "$TEST_AREA/background"
+(WORK="$TEST_AREA/background" COLUMNS=100 LINES=30 menu_loop <<< $'14\n\n') > "$OUT" 2>&1
+grep -Fq 'Установлена v1.11.0' "$OUT"
+grep -Fq 'Новое меню 1.11.0' "$OUT"
+[[ ! -e $TEST_AREA/background ]]
+cmp "$installed" "$remote"
+(
+    echo '# local edit' >> "$installed"
+    reject run_action 14
+    [[ ${menu_next:-continue} == continue && $last_update_check == error ]]
+)
+cp "$remote" "$installed"
+pass 'Повторное открытие меню после автообновления и защита от запуска изменённого файла'
+
 echo 'keep' > "$BIN_DIR/keep"
 [[ $(auto_update_state) == off ]]
 menu_loop <<< $'a\n\n0' > "$OUT" 2>&1
@@ -401,9 +415,15 @@ grep -Fq 'Ошибка обновления APT' "$OUT"
 pass 'Обновление, выбор перезагрузки и остановка при ошибке'
 
 TERM=xterm NO_COLOR='' FAIL_COMMAND='apt-get -o Dpkg::Progress-Fancy=1 dist-upgrade -y' reject run_action 2 <<< 2
+system_menu_item > "$OUT"
+grep -Fq 'Ошибка обновления APT' "$OUT"
 if grep -q 'autoremove' "$CALLS"; then exit 1; fi
 TERM=xterm NO_COLOR='' FAIL_COMMAND='apt-get -o Dpkg::Progress-Fancy=1 autoremove -y' reject run_action 2 <<< 2
+system_menu_item > "$OUT"
+grep -Fq 'Ошибка обновления APT' "$OUT"
 run_action 2 <<< 1 > "$OUT" 2>&1
+system_menu_item > "$OUT"
+grep -Fq 'Система обновлена' "$OUT"
 if grep -q '^systemctl reboot' "$CALLS"; then exit 1; fi
 pass 'Без перезагрузки при ошибке установки, очистки или выборе первого режима'
 
@@ -744,6 +764,20 @@ grep -Fq 'Порт RemnaNode для панели Remnawave (пункт 4): 5554/
 check_line "$CALLS" 'nano docker-compose.yml'
 grep -Fq 'Резервная копия' "$OUT"
 pass 'Повторная установка ноды открывает редактор сразу после резервной копии'
+
+(
+    NODE_DIR="$TEST_AREA/existing-node"
+    mkdir "$NODE_DIR"
+    for file in docker-compose.yaml docker-compose.yml compose.yml compose.yaml; do
+        echo 'services: {}' > "$NODE_DIR/$file"
+        export EXPECT_COMPOSE_FILE="$file"
+        run_action 7 </dev/null > "$OUT" 2>&1
+        check_line "$CALLS" "nano $file"
+        run_action 5 <<< 1 > "$OUT" 2>&1
+        if [[ $file == docker-compose.yaml && -e $NODE_DIR/docker-compose.yml ]]; then exit 1; fi
+    done
+)
+pass 'Установка и перезапуск RemnaNode используют один и тот же файл Compose'
 
 (
     # Имитируем чистую систему, сохраняя заглушки в PATH.

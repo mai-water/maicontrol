@@ -23,7 +23,7 @@ jobs:
       - name: Simulate menu actions
         run: bash tests/test.sh
       - name: Verify installation and removal on Ubuntu
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         run: |
           bash maicontrol.sh --install
           cmp maicontrol.sh /usr/local/bin/maicontrol
@@ -32,3 +32,29 @@ jobs:
           maicontrol uninstall
           test ! -e /usr/local/bin/maicontrol
           test -s maicontrol.sh
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify release version and prepare checksum
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fxq "VERSION=${GITHUB_REF_NAME#v}" maicontrol.sh
+          test -s "releases/$GITHUB_REF_NAME.md"
+          sha256sum maicontrol.sh > SHA256SUMS
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" maicontrol.sh SHA256SUMS \
+            --verify-tag --title "maicontrol $GITHUB_REF_NAME" \
+            --notes-file "releases/$GITHUB_REF_NAME.md" --latest

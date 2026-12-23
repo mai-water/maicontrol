@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.8.2
+VERSION=1.8.3
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -132,13 +132,13 @@ last_update_check=''
 update_maicontrol() {
     local mode=$1 target="$BIN_DIR/maicontrol" candidate="$WORK/maicontrol.sh"
     local installed='' current latest newest
+    last_update_check=error
     if [[ -e $target ]] && ! installed=$(script_version "$target"); then
         fail 'Не удалось определить установленную версию. Повторите установку по инструкции в README.'
         return 1
     fi
     current=${installed:-$VERSION}
     step "Проверяю обновления maicontrol на GitHub. Текущая версия — v$current."
-    last_update_check=error
     if ! download_script "$MAICONTROL_URL" "$candidate"; then
         fail 'Не удалось скачать или проверить maicontrol. Текущая версия сохранена.'
         return 1
@@ -150,6 +150,16 @@ update_maicontrol() {
         return 1
     fi
     if [[ $current == "$latest" ]]; then
+        # Таймер мог заменить команду, пока это меню было открыто.
+        if [[ $mode == menu && $current != "$VERSION" ]]; then
+            if ! cmp -s "$target" "$candidate"; then
+                fail 'Установленный файл отличается от версии на GitHub. Проверьте его перед запуском.'
+                return 1
+            fi
+            menu_next='reload'
+            ok "Версия v$current уже установлена. При возврате откроется обновлённое меню."
+            return 0
+        fi
         last_update_check=current
         ok "У вас последняя версия maicontrol v$current."
         return 0
@@ -340,17 +350,17 @@ update_system() {
             *) warn 'Введите 1, 2 или 0.' ;;
         esac
     done
+    apt_refresh_time=-1
     step 'Обновляю списки пакетов...'
     if ! apt-get -o APT::Update::Error-Mode=any update; then
-        apt_refresh_time=-1
         fail 'Не удалось обновить списки APT. Установка пакетов отменена.'
         return 1
     fi
-    apt_refresh_time=${EPOCHSECONDS:-$(date +%s)}
     step 'Устанавливаю обновления системы...'
     apt-get -o "Dpkg::Progress-Fancy=$progress" dist-upgrade -y || return 1
     step 'Удаляю ненужные зависимости...'
     apt-get -o "Dpkg::Progress-Fancy=$progress" autoremove -y || return 1
+    apt_refresh_time=${EPOCHSECONDS:-$(date +%s)}
     ok 'Обновление системы завершено.'
     if [[ $mode == 2 ]]; then
         step 'Перезагружаю сервер...'
@@ -724,8 +734,27 @@ require_compose() {
     docker info >/dev/null || { fail 'Проверьте, запущен ли Docker.'; return 1; }
 }
 
+node_compose_file() {
+    local file
+    for file in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+        if [[ -f $NODE_DIR/$file ]]; then
+            printf '%s\n' "$file"
+            return 0
+        fi
+    done
+    return 1
+}
+
+prepare_node_compose() {
+    # Установка и перезапуск выполняются в отдельных подоболочках.
+    # Все последующие команды Compose должны использовать проверенный файл.
+    export COMPOSE_FILE="$1"
+    step "Проверяю $COMPOSE_FILE..."
+    docker compose config -q
+}
+
 restart_node() (
-    local choice
+    local choice file
     menu_item 1 'Обычный перезапуск'
     menu_item 2 'Перезапуск с pull и просмотром логов'
     field_hint
@@ -737,11 +766,11 @@ restart_node() (
     esac
     step 'Проверяю Docker и конфигурацию ноды...'
     cd "$NODE_DIR" || return 1
-    if ! node_configured; then
+    if ! file=$(node_compose_file); then
         fail "Не найден файл Compose в $NODE_DIR."
         return 1
     fi
-    require_compose && docker compose config -q || return 1
+    require_compose && prepare_node_compose "$file" || return 1
     step 'Останавливаю RemnaNode...'
     docker compose down || return 1
     if [[ $choice == 2 ]]; then step 'Загружаю свежие образы...'; fi
@@ -822,6 +851,7 @@ configure_cron() {
 }
 
 install_node() (
+    local file
     show_node_port
     step 'Проверяю зависимости RemnaNode...'
     if ! has docker; then
@@ -844,16 +874,18 @@ install_node() (
     require_compose || return 1
     mkdir -p "$NODE_DIR" && cd "$NODE_DIR" || return 1
     umask 077
-    if [[ -f docker-compose.yml ]]; then
-        backup_file "$NODE_DIR/docker-compose.yml" >/dev/null || return 1
+    if file=$(node_compose_file); then
+        backup_file "$NODE_DIR/$file" >/dev/null || return 1
+    else
+        file=docker-compose.yml
     fi
-    step 'Вставьте конфигурацию ноды из панели. Сохраните её через Ctrl+O, Enter, Ctrl+X.'
-    nano docker-compose.yml || return 1
-    [[ -s docker-compose.yml ]] || { fail 'Файл docker-compose.yml пуст. Запуск отменён.'; return 1; }
-    chmod 600 docker-compose.yml || return 1
-    export COMPOSE_FILE=docker-compose.yml
-    step 'Проверяю docker-compose.yml и запускаю ноду...'
-    docker compose config -q && docker compose up -d || return 1
+    step "Вставьте конфигурацию из панели в $file. Сохраните её через Ctrl+O, Enter, Ctrl+X."
+    nano "$file" || return 1
+    [[ -s $file ]] || { fail "Файл $file пуст. Запуск отменён."; return 1; }
+    chmod 600 "$file" || return 1
+    prepare_node_compose "$file" || return 1
+    step 'Запускаю ноду...'
+    docker compose up -d || return 1
     ok 'RemnaNode запущена.'
     follow_logs -t
 )
@@ -1483,14 +1515,9 @@ service_menu_item() {
     esac
 }
 
-node_configured() {
-    [[ -f $NODE_DIR/docker-compose.yml || -f $NODE_DIR/docker-compose.yaml ||
-       -f $NODE_DIR/compose.yml || -f $NODE_DIR/compose.yaml ]]
-}
-
 node_menu_item() {
     local label=${menu_labels[5]} states state running=0 total=0
-    if ! node_configured; then
+    if ! node_compose_file >/dev/null; then
         menu_item 5 "$label" 'Нет файла Compose' 'нет' "$red"
     elif ! has docker; then
         menu_item 5 "$label" 'Docker не установлен' 'нет Docker' "$red"
@@ -1516,7 +1543,7 @@ node_menu_item() {
 
 node_install_menu_item() {
     local port hint='Нет конфига' compact='нет' color=$red
-    if node_configured; then hint='Есть конфиг'; compact='конфиг'; color=$green; fi
+    if node_compose_file >/dev/null; then hint='Есть конфиг'; compact='конфиг'; color=$green; fi
     if port=$(saved_node_port); then
         hint+=" · Порт из UFW: $port"
         compact=$port
@@ -1549,7 +1576,12 @@ installation_menu_item() {
 }
 
 update_menu_item() {
-    local label=${menu_labels[14]}
+    local label=${menu_labels[14]} installed
+    if [[ $last_update_check != error && -f $BIN_DIR/maicontrol ]] &&
+       installed=$(script_version "$BIN_DIR/maicontrol") && [[ $installed != "$VERSION" ]]; then
+        menu_item 14 "$label" "Установлена v$installed" "v$installed" "$accent"
+        return
+    fi
     case "$last_update_check" in
         '')      menu_item 14 "$label" "Запущена v$VERSION" "v$VERSION" "$accent" ;;
         current) menu_item 14 "$label" "v$VERSION · актуальна" 'актуальна' "$green" ;;
