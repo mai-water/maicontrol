@@ -74,25 +74,42 @@ cmp ./maicontrol.sh "$BIN_DIR/maicontrol"
 bash "$BIN_DIR/maicontrol" --preview > "$OUT"
 [[ $(grep -Ec '^ +[0-9]+\) ' "$OUT") == 15 ]]
 grep -Fq '12)  Проверить обновление скрипта' "$OUT"
-grep -Fq '13)  Удалить maicontrol' "$OUT"
-grep -Fq '14)  Отключить IPv6' "$OUT"
+grep -Fq '13)  Отключить IPv6' "$OUT"
+grep -Fq '14)  Удалить maicontrol' "$OUT"
 if grep -Fq $'\e[' "$OUT"; then exit 1; fi
 reject main --unknown
 pass 'Установка, предпросмотр и проверка аргументов'
 
+check_menu_tail() {
+    # Последнее действие отделено пустой строкой, за ним только выход.
+    awk '
+        /[0-9]+\)  / {previous = last; last = $1}
+        /[0-9]+\)  Удалить maicontrol/ {item = $1; gap = (prev_line == "")}
+        {prev_line = $0}
+        END {exit !(gap && item == previous && last == "0)")}
+    ' "$OUT"
+}
+
 (
+    COLUMNS=100 LINES=32 show_menu </dev/null > "$OUT"
+    check_menu_tail
     COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+    check_menu_tail
     grep -Fq 'показ пароля один раз' "$OUT"
     grep -Fq '██▄' "$OUT"
     [[ $(wc -l < "$OUT") -lt 24 && $(wc -L < "$OUT") -lt 80 ]]
     LC_ALL=C COLUMNS=80 LINES=24 show_menu </dev/null > "$TEST_AREA/menu-c"
     cmp "$OUT" "$TEST_AREA/menu-c"
     COLUMNS=40 LINES=20 show_menu </dev/null > "$OUT"
+    check_menu_tail
     grep -Fq 'maicontrol' "$OUT"
     grep -Fq '· один раз' "$OUT"
     [[ $(wc -l < "$OUT") -lt 20 && $(wc -L < "$OUT") -lt 40 ]]
     for mode in xterm xterm-256color; do
         TERM=$mode set_palette
+        COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
+        grep -Fq "${green}13)${reset}  Отключить IPv6" "$OUT"
+        grep -Fq "${red}14)${reset}  Удалить maicontrol" "$OUT"
         return_prompt <<< '' > "$OUT" 2>&1
         grep -Fq "${green}❯  ${bold}${accent}Вернуться в меню — Enter...${reset}" "$OUT"
         if grep -Eq '(\[|;)(4[0-9]|10[0-7])(;|m)' "$OUT"; then exit 1; fi
@@ -102,7 +119,7 @@ pass 'Установка, предпросмотр и проверка аргу�
 pass 'Меню 80×24 и 40×20, подсветка Enter и чистый вывод без ANSI'
 
 printf 'Port 22\n' > "$SSH_CONFIG"
-for item in 1 2 4 5 6 7 8 9 10 12 13; do check_cancel "$item"; done
+for item in 1 2 4 5 6 7 8 9 10 12 14; do check_cancel "$item"; done
 check_cancel 1 $'2\n0'
 check_cancel 6 $'1\n0'
 check_cancel 4 $'22\n0'
@@ -190,20 +207,21 @@ cmp "$installed" "$remote"
 pass 'Установка из пункта 12 и открытие новой версии по Enter'
 
 echo 'keep' > "$BIN_DIR/keep"
-menu_loop <<< $'13\n\n\n13\n1\n\n0' > "$OUT" 2>&1
+menu_loop <<< $'14\n\n\n14\n1\n\n0' > "$OUT" 2>&1
 [[ $(grep -Fc 'Удаление отменено.' "$OUT") == 2 ]]
 cmp "$installed" "$remote"
 mkdir -p "$TEST_AREA/blocked-delete/maicontrol"
-BIN_DIR="$TEST_AREA/blocked-delete" menu_loop <<< $'13\n2\n\n0' > "$OUT" 2>&1
+BIN_DIR="$TEST_AREA/blocked-delete" menu_loop <<< $'14\n2\n\n0' > "$OUT" 2>&1
 grep -Fq 'Действие не завершено' "$OUT"
 grep -Fq 'Вернуться в меню — Enter...' "$OUT"
-menu_loop <<< $'13\n2\n\n0' > "$OUT" 2>&1
+menu_loop <<< $'14\n2\n\n0' > "$OUT" 2>&1
+grep -Fq '14  /  Удалить maicontrol' "$OUT"
 grep -Fq 'maicontrol удалён' "$OUT"
 if grep -Fq 'Вернуться в меню' "$OUT"; then exit 1; fi
 [[ $(grep -Fc 'Выберите пункт [0–14]' "$OUT") == 1 ]]
 [[ ! -e $installed && -s ./maicontrol.sh ]]
 check_line "$BIN_DIR/keep" 'keep'
-pass 'Пункт 13, отмена через Enter и 1, ошибка удаления и выход после подтверждения'
+pass 'Пункт 14, отмена через Enter и 1, ошибка удаления и выход после подтверждения'
 
 install_command ./maicontrol.sh maicontrol > "$OUT"
 reject main uninstall keep
@@ -574,7 +592,8 @@ reject run_action 11 <<< 2
 check_line "$UFW_RULES" 'unrecognized'
 pass 'Изменение только двух блоков ICMP, повтор и откат UFW'
 
-reject run_action 14 <<< 2
+reject run_action 13 <<< 2
+grep -Fq '13  /  Отключить IPv6' "$OUT"
 COLUMNS=80 LINES=24 show_menu </dev/null > "$OUT"
 grep -Fq 'Статус IPv6 недоступен' "$OUT"
 for iface in all default lo eth0; do
@@ -587,29 +606,29 @@ echo 1 > "$IPV6_CONF/lo/disable_ipv6"
 [[ $(ipv6_state) == partial ]]
 ipv6_menu_item > "$OUT"
 grep -Fq 'IPv6 включён частично' "$OUT"
-SSH_CONNECTION='2001:db8::1 5555 2001:db8::2 22' reject run_action 14 <<< 2
+SSH_CONNECTION='2001:db8::1 5555 2001:db8::2 22' reject run_action 13 <<< 2
 grep -Fq 'Подключитесь по IPv4' "$OUT"
-SSH_CLIENT='2001:db8::1 5555 22' reject run_action 14 <<< 2
-check_cancel 14
-run_action 14 <<< '' > "$OUT" 2>&1
+SSH_CLIENT='2001:db8::1 5555 22' reject run_action 13 <<< 2
+check_cancel 13
+run_action 13 <<< '' > "$OUT" 2>&1
 [[ ! -e $IPV6_RULES && ! -e $IPV6_UNIT ]]
 if grep -Eq '^(sysctl |systemctl enable )' "$CALLS"; then exit 1; fi
 pass 'Статус IPv6 по интерфейсам, защита SSH по IPv6 и отмена'
 
 mkdir -p "$TEST_AREA/sysctl.d"
 echo custom > "$IPV6_RULES"
-reject run_action 14 <<< 2
+reject run_action 13 <<< 2
 check_line "$IPV6_RULES" custom
 rm -- "$IPV6_RULES"
-FAIL_COMMAND='systemctl enable maicontrol-ipv6.service' reject run_action 14 <<< 2
+FAIL_COMMAND='systemctl enable maicontrol-ipv6.service' reject run_action 13 <<< 2
 [[ ! -e $IPV6_UNIT && ! -e $IPV6_RULES ]]
-IGNORE_IFACE=yes reject run_action 14 <<< 2
+IGNORE_IFACE=yes reject run_action 13 <<< 2
 [[ ! -e $IPV6_UNIT && ! -e $IPV6_RULES && $(ipv6_state) == partial ]]
 check_line "$IPV6_CONF/default/disable_ipv6" 0
 check_line "$TEST_AREA/ipv6-unit" disabled
 pass 'Сохранение чужой конфигурации и откат IPv6 при сбое systemd или частичном применении'
 
-SSH_CONNECTION='192.0.2.1 5555 192.0.2.2 22' run_action 14 <<< 2 > "$OUT" 2>&1
+SSH_CONNECTION='192.0.2.1 5555 192.0.2.2 22' run_action 13 <<< 2 > "$OUT" 2>&1
 [[ $(ipv6_state) == disabled ]]
 check_line "$TEST_AREA/ipv6-unit" enabled
 check_line "$IPV6_UNIT" 'After=network-online.target'
@@ -618,7 +637,7 @@ check_line "$IPV6_UNIT" "ExecStart=/sbin/sysctl -q -p $IPV6_RULES"
 if [[ $OSTYPE == linux* ]] && has systemd-analyze; then
     systemd-analyze verify "$IPV6_UNIT"
 fi
-run_action 14 </dev/null > "$OUT" 2>&1
+run_action 13 </dev/null > "$OUT" 2>&1
 grep -Fq 'IPv6 уже выключен' "$OUT"
 [[ $(grep -c '^sysctl ' "$CALLS") == 1 ]]
 echo 0 > "$IPV6_CONF/eth0/disable_ipv6"

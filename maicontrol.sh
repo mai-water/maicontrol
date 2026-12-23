@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.5.0
+VERSION=1.5.1
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
@@ -900,19 +900,12 @@ measure_terminal() {
     [[ $screen_rows =~ ^[1-9][0-9]{0,3}$ ]] || screen_rows=30
 }
 
-show_banner() {
-    if (( screen_cols < 76 || screen_rows < 24 )); then
-        printf '  %s[>_]%s  %smai%scontrol%s  %sv%s%s\n' \
-            "$green" "$reset" "$green" "$accent" "$reset" "$violet" "$VERSION" "$reset"
-        return
-    fi
+show_logo() {
     printf '%s\n' \
         "   ${green}██▄    ▄██    █▄ ▄█ ▄▀▀▀▄ ▀█▀ ${accent}▄▀▀▀▀ ▄▀▀▀▄ █▄  █ ▀▀█▀▀ █▀▀▀▄ ▄▀▀▀▄ █${reset}" \
         "  ${green}▄█▀▀▀▀▀▀▀▀█▄   █ █ █ █▄▄▄█  █  ${accent}█     █   █ █▀▄ █   █   █▄▄▄▀ █   █ █${reset}" \
         " ${violet}▀██  ${yellow}█  █${violet}  ██▀  ${green}█   █ █   █  █  ${violet}█     █   █ █  ██   █   █ ▀▄  █   █ █${reset}" \
         "   ${violet}▀▀██████▀▀    ${green}▀   ▀ ▀   ▀ ▀▀▀ ${violet} ▀▀▀▀  ▀▀▀  ▀   ▀   ▀   ▀   ▀  ▀▀▀  ▀▀▀▀▀${reset}"
-    printf '     %sv%-9s%s  %sУправление сервером%s   %s/   Debian · Ubuntu   /   RemnaNode%s\n' \
-        "$yellow" "$VERSION" "$reset" "$bold" "$reset" "$dim" "$reset"
 }
 
 section_title() {
@@ -929,7 +922,7 @@ section_title() {
 menu_item() {
     local LC_ALL=C.UTF-8
     local number=$1 label=$2 hint=${3:-} key=$green note=${5:-$dim}
-    if [[ $number == 0 || $number == 13 ]]; then key=$red; fi
+    if [[ $number == 0 || $number == "$uninstall_item" ]]; then key=$red; fi
     if [[ $number == 1 ]]; then note=$yellow; fi
     if [[ $number == 3 ]]; then note=$accent; fi
     printf '  %s%2s)%s  %s' "$key" "$number" "$reset" "$label"
@@ -958,9 +951,11 @@ menu_labels=(
     'Ограничить торренты'
     'Отключить ICMP для IPv4'
     'Проверить обновление скрипта'
-    'Удалить maicontrol'
     'Отключить IPv6'
 )
+# Удаление всегда идёт после остальных действий, перед выходом.
+uninstall_item=${#menu_labels[@]}
+menu_labels+=('Удалить maicontrol')
 
 # В меню читаем только локальные данные. Не запускаем apt-get update при отрисовке.
 apt_update_count() {
@@ -1036,47 +1031,67 @@ ufw_menu_item() {
 }
 
 ipv6_menu_item() {
-    local label=${menu_labels[14]} state
+    local label=${menu_labels[13]} state
     state=$(ipv6_state 2>/dev/null) || state=unknown
     case "$state" in
-        enabled)  menu_item 14 "$label" 'IPv6 включён' 'вкл.' "$green" ;;
-        disabled) menu_item 14 "$label" 'IPv6 выключен' 'выкл.' "$red" ;;
-        partial)  menu_item 14 "$label" 'IPv6 включён частично' 'частично' "$yellow" ;;
-        *)        menu_item 14 "$label" 'Статус IPv6 недоступен' '?' "$dim" ;;
+        enabled)  menu_item 13 "$label" 'IPv6 включён' 'вкл.' "$green" ;;
+        disabled) menu_item 13 "$label" 'IPv6 выключен' 'выкл.' "$red" ;;
+        partial)  menu_item 13 "$label" 'IPv6 включён частично' 'частично' "$yellow" ;;
+        *)        menu_item 13 "$label" 'Статус IPv6 недоступен' '?' "$dim" ;;
     esac
 }
 
 show_menu() {
     measure_terminal
-    show_banner
-    if (( screen_rows >= 27 )); then printf '\n'; fi
-    section_title "$accent" 'СЕРВЕР'
+    # Резервируем три заголовка, отступ перед удалением и строку ввода.
+    local spare=$((screen_rows - ${#menu_labels[@]} - 5)) prefix_width
+    if (( screen_cols >= 76 && spare >= 4 )); then
+        show_logo
+        spare=$((spare - 4))
+        printf '     %sv%-9s%s' "$yellow" "$VERSION" "$reset"
+        prefix_width=15
+        if (( spare > 0 )); then
+            printf '  %sУправление сервером%s   %s/   Debian · Ubuntu   /   RemnaNode%s' \
+                "$bold" "$reset" "$dim" "$reset"
+        fi
+    else
+        printf '  %s[>_]%s  %smai%scontrol%s  %sv%s%s' \
+            "$green" "$reset" "$green" "$accent" "$reset" "$violet" "$VERSION" "$reset"
+        prefix_width=$((21 + ${#VERSION}))
+    fi
+    if (( spare <= 0 )); then
+        screen_cols=$((screen_cols - prefix_width)) section_title "$accent" 'СЕРВЕР'
+    else
+        printf '\n'
+        if (( spare >= 4 )); then printf '\n'; fi
+        section_title "$accent" 'СЕРВЕР'
+    fi
     menu_item 1 "${menu_labels[1]}" 'показ пароля один раз' 'один раз'
     system_menu_item
     ssh_menu_item
     ufw_menu_item
-    if (( screen_rows >= 29 )); then printf '\n'; fi
+    if (( spare >= 6 )); then printf '\n'; fi
     section_title "$violet" 'НОДА И ОБСЛУЖИВАНИЕ'
     menu_item 5 "${menu_labels[5]}" 'с обновлением или без'
     menu_item 6 "${menu_labels[6]}" 'cron · по средам в 03:00'
     menu_item 7 "${menu_labels[7]}" 'Docker Compose'
     menu_item 8 "${menu_labels[8]}" 'logrotate · очистка'
-    if (( screen_rows >= 29 )); then printf '\n'; fi
+    if (( spare >= 6 )); then printf '\n'; fi
     section_title "$yellow" 'ИНСТРУМЕНТЫ И СЕТЬ'
     menu_item 9 "${menu_labels[9]}" 'диагностика сервера'
     menu_item 10 "${menu_labels[10]}" 'tblocker'
     menu_item 11 "${menu_labels[11]}" 'UFW · INPUT и FORWARD'
-    if (( screen_rows >= 30 )); then printf '\n'; fi
     menu_item 12 "${menu_labels[12]}" 'maicontrol · GitHub'
-    menu_item 13 "${menu_labels[13]}" 'с подтверждением'
     ipv6_menu_item
-    if (( screen_rows >= 26 )); then printf '\n'; fi
+    printf '\n'
+    menu_item "$uninstall_item" "${menu_labels[uninstall_item]}" 'с подтверждением'
+    if (( spare >= 2 )); then printf '\n'; fi
     menu_item 0 "${menu_labels[0]}"
-    if (( screen_rows >= 25 )); then printf '\n'; fi
+    if (( spare >= 3 )); then printf '\n'; fi
 }
 
 run_action() {
-    if [[ $1 =~ ^([1-9]|1[0-4])$ ]]; then
+    if [[ $1 =~ ^[1-9][0-9]?$ ]] && (( $1 <= uninstall_item )); then
         section_title "$accent" "$1  /  ${menu_labels[$1]}"
         printf '\n'
     fi
@@ -1093,9 +1108,9 @@ run_action() {
         10) install_tblocker ;;
         11) disable_icmp ;;
         12) start_action 'проверить обновления' && update_maicontrol menu ;;
-        13) uninstall_from_menu ;;
-        14) disable_ipv6 ;;
-        *) fail 'Выберите пункт от 0 до 14.' ;;
+        13) disable_ipv6 ;;
+        "$uninstall_item") uninstall_from_menu ;;
+        *) fail "Выберите пункт от 0 до $uninstall_item." ;;
     esac
 }
 
@@ -1104,7 +1119,7 @@ menu_loop() {
     while :; do
         if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[H\033[2J'; fi
         show_menu
-        ask choice "${bold}Выберите пункт${reset} ${accent}[0–14]${reset}  " || break
+        ask choice "${bold}Выберите пункт${reset} ${accent}[0–$uninstall_item]${reset}  " || break
         case "$choice" in
             0|q|Q) break ;;
             '') continue ;;
