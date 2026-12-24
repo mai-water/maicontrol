@@ -3,7 +3,7 @@
 set +x
 set -o pipefail
 
-VERSION=1.8.3
+VERSION=1.8.4
 # Код отмены доходит до меню и из подоболочек, в том числе через $(read_port ...).
 CANCELLED=200
 BIN_DIR=/usr/local/bin
