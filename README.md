@@ -65,6 +65,12 @@ maicontrol
 
 ## Меню
 
+<p align="center">
+  <img src=".github/assets/menu.png" width="760" alt="Главное меню maicontrol со статусами SSH, UFW, RemnaNode и других служб">
+  <br>
+  <em>Пример меню после запуска maicontrol. Порты и статусы зависят от настроек сервера.</em>
+</p>
+
 Введите номер или **A** и нажмите **Enter**. В запросах maicontrol **0** отменяет ввод, в главном меню — закрывает скрипт.
 
 > [!WARNING]
